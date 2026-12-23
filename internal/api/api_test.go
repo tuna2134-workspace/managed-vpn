@@ -1,0 +1,886 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tuna2134-workspace/managed-vpn/internal/auth"
+	"github.com/tuna2134-workspace/managed-vpn/internal/config"
+	"github.com/tuna2134-workspace/managed-vpn/internal/store"
+)
+
+const testAdminPassword = "correct horse battery staple"
+
+type testEnv struct {
+	t   *testing.T
+	st  *store.Store
+	srv *Server
+	ts  *httptest.Server
+	cfg *config.Config
+	ctx context.Context
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "api-test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cfg := &config.Config{
+		ListenAddr:             ":0",
+		DBPath:                 "",
+		BaseURL:                "http://localhost:8080",
+		SecureCookies:          false,
+		SessionIdleTimeout:     30 * time.Minute,
+		SessionAbsoluteTimeout: 8 * time.Hour,
+		AuditSalt:              "test-audit-salt",
+		StaticDir:              filepath.Join(t.TempDir(), "no-static-dir"),
+	}
+	srv := NewServer(st, cfg)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return &testEnv{t: t, st: st, srv: srv, ts: ts, cfg: cfg, ctx: context.Background()}
+}
+
+func newClient(t *testing.T) *http.Client {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar.New: %v", err)
+	}
+	return &http.Client{Jar: jar, Timeout: 15 * time.Second}
+}
+
+func (e *testEnv) do(c *http.Client, method, path string, body any) (*http.Response, []byte) {
+	e.t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			e.t.Fatalf("marshal body: %v", err)
+		}
+		rdr = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(e.ctx, method, e.ts.URL+path, rdr)
+	if err != nil {
+		e.t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Requested-With", auth.CSRFHeaderValue)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		e.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		e.t.Fatalf("read body: %v", err)
+	}
+	return resp, data
+}
+
+func (e *testEnv) setupAdmin(c *http.Client) (store.User, store.Organization) {
+	e.t.Helper()
+	resp, data := e.do(c, http.MethodPost, "/api/v1/setup/init", map[string]any{
+		"username": "admin",
+		"email":    "admin@example.com",
+		"password": testAdminPassword,
+		"org_name": "Acme",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		e.t.Fatalf("setup init status = %d, body = %s", resp.StatusCode, data)
+	}
+	var out struct {
+		User         store.User         `json:"user"`
+		Organization store.Organization `json:"organization"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		e.t.Fatalf("decode setup response: %v (%s)", err, data)
+	}
+	return out.User, out.Organization
+}
+
+func (e *testEnv) createUserAndLogin(username, email, password string) *http.Client {
+	e.t.Helper()
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		e.t.Fatalf("HashPassword: %v", err)
+	}
+	if _, err := e.st.CreateUser(e.ctx, username, email, hash, false); err != nil {
+		e.t.Fatalf("CreateUser: %v", err)
+	}
+	c := newClient(e.t)
+	resp, data := e.do(c, http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"identifier": username,
+		"password":   password,
+	})
+	if resp.StatusCode != http.StatusOK {
+		e.t.Fatalf("login %s status = %d, body = %s", username, resp.StatusCode, data)
+	}
+	return c
+}
+
+func (e *testEnv) createOrg(c *http.Client, name, slug string) store.Organization {
+	e.t.Helper()
+	resp, data := e.do(c, http.MethodPost, "/api/v1/orgs", map[string]any{
+		"name": name,
+		"slug": slug,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		e.t.Fatalf("create org status = %d, body = %s", resp.StatusCode, data)
+	}
+	var org store.Organization
+	if err := json.Unmarshal(data, &org); err != nil {
+		e.t.Fatalf("decode org: %v", err)
+	}
+	return org
+}
+
+func (e *testEnv) createKey(c *http.Client, orgID string, reusable bool) (store.PreAuthKey, string) {
+	e.t.Helper()
+	resp, data := e.do(c, http.MethodPost, "/api/v1/orgs/"+orgID+"/keys", map[string]any{
+		"reusable":         reusable,
+		"ephemeral":        false,
+		"expires_in_hours": 24,
+		"tags":             []string{"prod"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		e.t.Fatalf("create key status = %d, body = %s", resp.StatusCode, data)
+	}
+	var out struct {
+		Key    store.PreAuthKey `json:"key"`
+		RawKey string           `json:"raw_key"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		e.t.Fatalf("decode key: %v", err)
+	}
+	return out.Key, out.RawKey
+}
+
+func cookieFromJar(c *http.Client, rawURL, name string) *http.Cookie {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	for _, ck := range c.Jar.Cookies(u) {
+		if ck.Name == name {
+			return ck
+		}
+	}
+	return nil
+}
+
+func findSetCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, c := range cookies {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func wgPublicKey(seed byte) string {
+	b := make([]byte, 32)
+	for i := range b {
+		b[i] = seed + byte(i)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func TestSetupInitAndDuplicateConflict(t *testing.T) {
+	env := newTestEnv(t)
+	client := newClient(t)
+
+	resp, data := env.do(client, http.MethodGet, "/api/v1/setup/status", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("setup status = %d, body = %s", resp.StatusCode, data)
+	}
+	if resp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		resp.Header.Get("X-Frame-Options") != "DENY" ||
+		resp.Header.Get("Referrer-Policy") != "no-referrer" ||
+		resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing security headers: %v", resp.Header)
+	}
+	var status struct {
+		Initialized bool `json:"initialized"`
+	}
+	if err := json.Unmarshal(data, &status); err != nil || status.Initialized {
+		t.Fatalf("initial setup status = %+v, err = %v", status, err)
+	}
+
+	// Password policy: 14 chars is rejected.
+	resp, _ = env.do(client, http.MethodPost, "/api/v1/setup/init", map[string]any{
+		"username": "admin", "email": "admin@example.com",
+		"password": strings.Repeat("a", 14), "org_name": "Acme",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("setup with 14-char password status = %d, want 400", resp.StatusCode)
+	}
+
+	// 15+ chars with unicode and spaces is accepted.
+	password := "päss wörd 密码 15!"
+	resp, data = env.do(client, http.MethodPost, "/api/v1/setup/init", map[string]any{
+		"username": "admin", "email": "admin@example.com",
+		"password": password, "org_name": "Acme",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup init status = %d, body = %s", resp.StatusCode, data)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("init missing Cache-Control no-store")
+	}
+	var out struct {
+		User         store.User         `json:"user"`
+		Organization store.Organization `json:"organization"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("decode init: %v", err)
+	}
+	if out.User.ID == "" || !out.User.IsSystemAdmin || out.Organization.ID == "" {
+		t.Fatalf("unexpected init response: %+v", out)
+	}
+	sid := findSetCookie(resp.Cookies(), auth.SessionCookieName)
+	if sid == nil || sid.Value == "" || !sid.HttpOnly || sid.SameSite != http.SameSiteLaxMode ||
+		sid.Path != "/" || sid.Secure || sid.Domain != "" || sid.MaxAge <= 0 {
+		t.Fatalf("unexpected session cookie on setup: %+v", sid)
+	}
+
+	// Duplicate setup returns 409 Conflict.
+	resp, _ = env.do(newClient(t), http.MethodPost, "/api/v1/setup/init", map[string]any{
+		"username": "admin2", "email": "admin2@example.com",
+		"password": testAdminPassword, "org_name": "Other",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate setup status = %d, want 409", resp.StatusCode)
+	}
+	if n, _ := env.st.CountUsers(env.ctx); n != 1 {
+		t.Fatalf("user count after duplicate setup = %d, want 1", n)
+	}
+
+	// Setup creates an authenticated session; /auth/me returns user/orgs/identities.
+	resp, data = env.do(client, http.MethodGet, "/api/v1/auth/me", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("me status = %d, body = %s", resp.StatusCode, data)
+	}
+	var me struct {
+		User                store.User                `json:"user"`
+		Organizations       []store.Organization      `json:"organizations"`
+		FederatedIdentities []store.FederatedIdentity `json:"federated_identities"`
+	}
+	if err := json.Unmarshal(data, &me); err != nil {
+		t.Fatalf("decode me: %v", err)
+	}
+	if me.User.Username != "admin" || len(me.Organizations) != 1 || len(me.FederatedIdentities) != 0 {
+		t.Fatalf("unexpected /me: %+v", me)
+	}
+	resp, data = env.do(client, http.MethodGet, "/api/v1/setup/status", nil)
+	if err := json.Unmarshal(data, &status); err != nil || !status.Initialized {
+		t.Fatalf("initialized status after init = %+v, err = %v", status, err)
+	}
+	_ = resp
+}
+
+func TestLoginGenericErrorAndLockout(t *testing.T) {
+	env := newTestEnv(t)
+	adminClient := newClient(t)
+	admin, _ := env.setupAdmin(adminClient)
+
+	loginClient := newClient(t)
+	// Unknown user and wrong password return the exact same generic error.
+	resp, data := env.do(loginClient, http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"identifier": "nobody", "password": "whatever-long-password",
+	})
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(data), `"error":"invalid credentials"`) {
+		t.Fatalf("unknown user login = %d %s", resp.StatusCode, data)
+	}
+	for i := 0; i < 5; i++ {
+		resp, data = env.do(loginClient, http.MethodPost, "/api/v1/auth/login", map[string]string{
+			"identifier": "admin", "password": "wrong password that is long",
+		})
+		if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(data), `"error":"invalid credentials"`) {
+			t.Fatalf("wrong password attempt %d = %d %s", i+1, resp.StatusCode, data)
+		}
+	}
+	var failed int
+	var lockedUntil int64
+	if err := env.st.DB().QueryRow(`SELECT failed_login_count, locked_until FROM users WHERE id = ?`, admin.ID).Scan(&failed, &lockedUntil); err != nil {
+		t.Fatalf("query lockout: %v", err)
+	}
+	if failed < 5 || lockedUntil <= time.Now().Unix() {
+		t.Fatalf("failed_login_count=%d locked_until=%d, want locked after 5 failures", failed, lockedUntil)
+	}
+	// Correct password while locked still yields generic 401.
+	resp, data = env.do(loginClient, http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"identifier": "admin", "password": testAdminPassword,
+	})
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(data), `"error":"invalid credentials"`) {
+		t.Fatalf("locked login = %d %s", resp.StatusCode, data)
+	}
+	// Disabled account also yields generic 401.
+	disabledHash, _ := auth.HashPassword("disabled user password 15")
+	disabled, err := env.st.CreateUser(env.ctx, "disabled", "disabled@example.com", disabledHash, false)
+	if err != nil {
+		t.Fatalf("CreateUser disabled: %v", err)
+	}
+	if _, err := env.st.DB().Exec(`UPDATE users SET disabled = 1 WHERE id = ?`, disabled.ID); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	resp, data = env.do(newClient(t), http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"identifier": "disabled", "password": "disabled user password 15",
+	})
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(data), `"error":"invalid credentials"`) {
+		t.Fatalf("disabled login = %d %s", resp.StatusCode, data)
+	}
+	// Audit log contains lockout event.
+	resp, data = env.do(adminClient, http.MethodGet, "/api/v1/admin/audit-logs", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("audit logs = %d %s", resp.StatusCode, data)
+	}
+	if !strings.Contains(string(data), "login_lockout") || !strings.Contains(string(data), "login_failure") {
+		t.Fatalf("audit logs missing login events: %s", data)
+	}
+}
+
+func TestLogoutClearsCookieAndRevokesSession(t *testing.T) {
+	env := newTestEnv(t)
+	client := newClient(t)
+	_, _ = env.setupAdmin(client)
+	cookie := cookieFromJar(client, env.ts.URL, auth.SessionCookieName)
+	if cookie == nil {
+		t.Fatalf("no session cookie after setup")
+	}
+	sessionID := strings.Split(cookie.Value, ".")[0]
+
+	resp, _ := env.do(client, http.MethodPost, "/api/v1/auth/logout", nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout status = %d, want 204", resp.StatusCode)
+	}
+	if resp.Header.Get("Clear-Site-Data") != `"cache", "cookies", "storage"` {
+		t.Fatalf("Clear-Site-Data = %q", resp.Header.Get("Clear-Site-Data"))
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("logout Cache-Control = %q", resp.Header.Get("Cache-Control"))
+	}
+	cleared := findSetCookie(resp.Cookies(), auth.SessionCookieName)
+	if cleared == nil || cleared.Value != "" || cleared.MaxAge >= 0 {
+		t.Fatalf("logout cookie not cleared: %+v", cleared)
+	}
+	// Reuse old cookie: must be rejected because session is revoked server-side.
+	req, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/auth/me", nil)
+	req.Header.Set("X-Requested-With", auth.CSRFHeaderValue)
+	req.Header.Set("Cookie", auth.SessionCookieName+"="+cookie.Value)
+	oldResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("old cookie request: %v", err)
+	}
+	oldResp.Body.Close()
+	if oldResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked session status = %d, want 401", oldResp.StatusCode)
+	}
+	var revoked int
+	if err := env.st.DB().QueryRow(`SELECT revoked FROM sessions WHERE id = ?`, sessionID).Scan(&revoked); err != nil {
+		t.Fatalf("query revoked: %v", err)
+	}
+	if revoked != 1 {
+		t.Fatalf("session revoked = %d, want 1", revoked)
+	}
+}
+
+func TestChangePasswordRotatesAndRevokesOtherSessions(t *testing.T) {
+	env := newTestEnv(t)
+	clientA := newClient(t)
+	admin, _ := env.setupAdmin(clientA)
+	oldCookie := cookieFromJar(clientA, env.ts.URL, auth.SessionCookieName)
+
+	// Second independent session for the same user.
+	clientB := newClient(t)
+	resp, data := env.do(clientB, http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"identifier": "admin", "password": testAdminPassword,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second login = %d %s", resp.StatusCode, data)
+	}
+	// List sessions: both active, exactly one marked current.
+	resp, data = env.do(clientA, http.MethodGet, "/api/v1/auth/sessions", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list sessions = %d %s", resp.StatusCode, data)
+	}
+	var list struct {
+		Sessions []sessionResponse `json:"sessions"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	currentCount := 0
+	for _, s := range list.Sessions {
+		if s.Current {
+			currentCount++
+		}
+	}
+	if len(list.Sessions) < 2 || currentCount != 1 {
+		t.Fatalf("sessions = %+v, want >=2 with one current", list.Sessions)
+	}
+
+	newPassword := "new correct horse battery staple"
+	// Wrong current password rejected without changing anything.
+	resp, _ = env.do(clientA, http.MethodPost, "/api/v1/auth/change-password", map[string]string{
+		"current_password": "not the current password",
+		"new_password":     newPassword,
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("change password wrong current = %d, want 400", resp.StatusCode)
+	}
+	// New password shorter than 15 rejected.
+	resp, _ = env.do(clientA, http.MethodPost, "/api/v1/auth/change-password", map[string]string{
+		"current_password": testAdminPassword,
+		"new_password":     "too short",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("change password short new = %d, want 400", resp.StatusCode)
+	}
+	resp, data = env.do(clientA, http.MethodPost, "/api/v1/auth/change-password", map[string]string{
+		"current_password": testAdminPassword,
+		"new_password":     newPassword,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("change password = %d %s", resp.StatusCode, data)
+	}
+	newCookie := cookieFromJar(clientA, env.ts.URL, auth.SessionCookieName)
+	if newCookie == nil || newCookie.Value == oldCookie.Value {
+		t.Fatalf("session was not rotated: old=%v new=%v", oldCookie, newCookie)
+	}
+	// Old cookie is revoked.
+	req, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/auth/me", nil)
+	req.Header.Set("X-Requested-With", auth.CSRFHeaderValue)
+	req.Header.Set("Cookie", auth.SessionCookieName+"="+oldCookie.Value)
+	oldResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("old cookie request: %v", err)
+	}
+	oldResp.Body.Close()
+	if oldResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old rotated session status = %d, want 401", oldResp.StatusCode)
+	}
+	// Other session (clientB) is revoked.
+	resp, _ = env.do(clientB, http.MethodGet, "/api/v1/auth/me", nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("other session status = %d, want 401", resp.StatusCode)
+	}
+	// New session works and new password authenticates.
+	resp, data = env.do(clientA, http.MethodGet, "/api/v1/auth/me", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rotated session me = %d %s", resp.StatusCode, data)
+	}
+	resp, _ = env.do(newClient(t), http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"identifier": "admin", "password": testAdminPassword,
+	})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old password login = %d, want 401", resp.StatusCode)
+	}
+	resp, data = env.do(newClient(t), http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"identifier": "admin", "password": newPassword,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("new password login = %d %s", resp.StatusCode, data)
+	}
+	_ = admin
+}
+
+func TestOrganizationIsolation(t *testing.T) {
+	env := newTestEnv(t)
+	adminClient := newClient(t)
+	_, orgA := env.setupAdmin(adminClient)
+	orgB := env.createOrg(adminClient, "Beta", "beta")
+
+	// User B belongs only to org B.
+	userB := env.createUserAndLogin("userb", "userb@example.com", "user b long password 15")
+	var userBID string
+	if err := env.st.DB().QueryRow(`SELECT id FROM users WHERE username = 'userb'`).Scan(&userBID); err != nil {
+		t.Fatalf("query userB: %v", err)
+	}
+	if _, err := env.st.AddMember(env.ctx, orgB.ID, userBID, "owner"); err != nil {
+		t.Fatalf("AddMember: %v", err)
+	}
+
+	// Admin creates a pre-auth key and registers a node in org A.
+	_, rawKeyA := env.createKey(adminClient, orgA.ID, true)
+	resp, data := env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+		"auth_key":    rawKeyA,
+		"public_key":  wgPublicKey(1),
+		"hostname":    "node-a",
+		"listen_port": 51820,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register node A = %d %s", resp.StatusCode, data)
+	}
+	var regA vpnRegisterResponse
+	if err := json.Unmarshal(data, &regA); err != nil {
+		t.Fatalf("decode register A: %v", err)
+	}
+
+	// User B must not access org A resources.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/orgs/" + orgA.ID + "/nodes", nil},
+		{http.MethodGet, "/api/v1/orgs/" + orgA.ID + "/keys", nil},
+		{http.MethodPost, "/api/v1/orgs/" + orgA.ID + "/keys", map[string]any{"reusable": true, "expires_in_hours": 1}},
+		{http.MethodPatch, "/api/v1/orgs/" + orgA.ID + "/nodes/" + regA.NodeID, map[string]any{"authorized": false}},
+		{http.MethodDelete, "/api/v1/orgs/" + orgA.ID + "/nodes/" + regA.NodeID, nil},
+		{http.MethodGet, "/api/v1/orgs/" + orgA.ID + "/members", nil},
+		{http.MethodDelete, "/api/v1/orgs/" + orgA.ID + "/keys/whatever", nil},
+	} {
+		resp, data := env.do(userB, tc.method, tc.path, tc.body)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("user B %s %s = %d (%s), want 403", tc.method, tc.path, resp.StatusCode, data)
+		}
+	}
+	// User B can access own org B resources.
+	resp, data = env.do(userB, http.MethodGet, "/api/v1/orgs/"+orgB.ID+"/nodes", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("user B own org nodes = %d %s", resp.StatusCode, data)
+	}
+	resp, data = env.do(userB, http.MethodGet, "/api/v1/orgs/"+orgB.ID+"/keys", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("user B own org keys = %d %s", resp.StatusCode, data)
+	}
+	// Node from org A cannot be deleted via org B path even by org B owner.
+	resp, data = env.do(userB, http.MethodDelete, "/api/v1/orgs/"+orgB.ID+"/nodes/"+regA.NodeID, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-org node delete = %d %s, want 404", resp.StatusCode, data)
+	}
+	// Non-admin cannot create orgs.
+	resp, data = env.do(userB, http.MethodPost, "/api/v1/orgs", map[string]any{"name": "Gamma", "slug": "gamma"})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("user B create org = %d %s, want 403", resp.StatusCode, data)
+	}
+	// System admin sees all organizations.
+	resp, data = env.do(adminClient, http.MethodGet, "/api/v1/orgs", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), orgA.ID) || !strings.Contains(string(data), orgB.ID) {
+		t.Fatalf("admin list orgs = %d %s", resp.StatusCode, data)
+	}
+}
+
+func TestPreAuthKeysVPNRegisterAndSyncPeers(t *testing.T) {
+	env := newTestEnv(t)
+	adminClient := newClient(t)
+	_, orgA := env.setupAdmin(adminClient)
+	orgB := env.createOrg(adminClient, "Beta", "beta")
+
+	keyA, rawKeyA := env.createKey(adminClient, orgA.ID, true)
+	_, rawKeyB := env.createKey(adminClient, orgB.ID, true)
+	if !strings.HasPrefix(rawKeyA, "vpk_") || keyA.ID == "" || keyA.KeyPrefix != rawKeyA[:12] {
+		t.Fatalf("unexpected created key: %+v raw=%q", keyA, rawKeyA)
+	}
+	// Only the SHA-256 hash is stored, never the raw key.
+	var storedKeyHash string
+	if err := env.st.DB().QueryRow(`SELECT key_hash FROM pre_auth_keys WHERE id = ?`, keyA.ID).Scan(&storedKeyHash); err != nil {
+		t.Fatalf("query key hash: %v", err)
+	}
+	if storedKeyHash == rawKeyA || len(storedKeyHash) != 64 || strings.Contains(storedKeyHash, rawKeyA) {
+		t.Fatalf("stored key hash %q is invalid or leaked raw key", storedKeyHash)
+	}
+	// Listing keys never exposes raw_key or key_hash.
+	resp, data := env.do(adminClient, http.MethodGet, "/api/v1/orgs/"+orgA.ID+"/keys", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list keys = %d %s", resp.StatusCode, data)
+	}
+	if strings.Contains(string(data), rawKeyA) || strings.Contains(string(data), `"key_hash"`) {
+		t.Fatalf("list keys leaked secret material: %s", data)
+	}
+
+	// Invalid WireGuard public key rejected.
+	resp, _ = env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+		"auth_key": rawKeyA, "public_key": "not-base64", "hostname": "bad",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("register invalid pubkey status = %d, want 400", resp.StatusCode)
+	}
+
+	register := func(key, hostname string, seed byte) vpnRegisterResponse {
+		t.Helper()
+		resp, data := env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+			"auth_key":    key,
+			"public_key":  wgPublicKey(seed),
+			"hostname":    hostname,
+			"listen_port": 51820,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s = %d %s", hostname, resp.StatusCode, data)
+		}
+		var out vpnRegisterResponse
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("decode register %s: %v", hostname, err)
+		}
+		return out
+	}
+	node1 := register(rawKeyA, "node-1", 1)
+	node2 := register(rawKeyA, "node-2", 2)
+	node3 := register(rawKeyB, "node-3", 3)
+
+	if node1.NodeID == "" || node1.NodeToken == "" || node1.MeshIP == "" || node1.OrgCIDR != orgA.CIDR || node1.DNSDomain != orgA.DNSDomain {
+		t.Fatalf("unexpected node1 registration: %+v", node1)
+	}
+	if node1.MeshIP == node2.MeshIP || node2.OrgCIDR != orgA.CIDR || node2.MeshIP == node3.MeshIP {
+		t.Fatalf("mesh IPs not unique: %q %q %q", node1.MeshIP, node2.MeshIP, node3.MeshIP)
+	}
+	if len(node1.Peers) != 0 {
+		t.Fatalf("node1 peers = %+v, want empty", node1.Peers)
+	}
+	if len(node2.Peers) != 1 || node2.Peers[0].NodeID != node1.NodeID || node2.Peers[0].PersistentKeepaliveSec != 25 {
+		t.Fatalf("node2 peers = %+v, want node1 only", node2.Peers)
+	}
+	if len(node3.Peers) != 0 {
+		t.Fatalf("node3 (other org) peers = %+v, want empty", node3.Peers)
+	}
+	var storedTokenHash string
+	if err := env.st.DB().QueryRow(`SELECT token_hash FROM nodes WHERE id = ?`, node1.NodeID).Scan(&storedTokenHash); err != nil {
+		t.Fatalf("query node token hash: %v", err)
+	}
+	if storedTokenHash == node1.NodeToken || len(storedTokenHash) != 64 || strings.Contains(storedTokenHash, node1.NodeToken) {
+		t.Fatalf("stored token hash %q invalid or leaked raw token", storedTokenHash)
+	}
+
+	// Sync node1: peers are authorized nodes in the same org only, excluding self.
+	syncClient := &http.Client{Timeout: 10 * time.Second}
+	body, _ := json.Marshal(map[string]any{
+		"endpoint": "", "listen_port": 51821, "rx_bytes": 12345, "tx_bytes": 67890,
+	})
+	req, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/vpn/sync", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+node1.NodeToken)
+	syncResp, err := syncClient.Do(req)
+	if err != nil {
+		t.Fatalf("sync request: %v", err)
+	}
+	syncData, _ := io.ReadAll(syncResp.Body)
+	syncResp.Body.Close()
+	if syncResp.StatusCode != http.StatusOK {
+		t.Fatalf("sync status = %d, body = %s", syncResp.StatusCode, syncData)
+	}
+	var syncOut vpnSyncResponse
+	if err := json.Unmarshal(syncData, &syncOut); err != nil {
+		t.Fatalf("decode sync: %v", err)
+	}
+	if syncOut.NodeID != node1.NodeID || syncOut.MeshIP != node1.MeshIP || syncOut.OrgCIDR != orgA.CIDR || !syncOut.Authorized {
+		t.Fatalf("unexpected sync response: %+v", syncOut)
+	}
+	if len(syncOut.Peers) != 1 || syncOut.Peers[0].NodeID != node2.NodeID {
+		t.Fatalf("sync peers = %+v, want only same-org node2", syncOut.Peers)
+	}
+	for _, p := range syncOut.Peers {
+		if p.NodeID == node1.NodeID || p.NodeID == node3.NodeID {
+			t.Fatalf("sync peers contain self or cross-org node: %+v", p)
+		}
+		if p.PersistentKeepaliveSec != 25 || p.AllowedIPs == nil {
+			t.Fatalf("peer missing keepalive/allowed_ips: %+v", p)
+		}
+	}
+	// Endpoint fallback used remote IP + listen_port and stats/last_seen updated.
+	resp, data = env.do(adminClient, http.MethodGet, "/api/v1/orgs/"+orgA.ID+"/nodes", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list nodes = %d %s", resp.StatusCode, data)
+	}
+	var nodeList struct {
+		Nodes []store.Node `json:"nodes"`
+	}
+	if err := json.Unmarshal(data, &nodeList); err != nil {
+		t.Fatalf("decode nodes: %v", err)
+	}
+	var foundNode1 *store.Node
+	for i := range nodeList.Nodes {
+		if nodeList.Nodes[i].ID == node1.NodeID {
+			foundNode1 = &nodeList.Nodes[i]
+		}
+	}
+	if foundNode1 == nil {
+		t.Fatalf("node1 not in node list")
+	}
+	if !strings.HasSuffix(foundNode1.Endpoint, ":51821") || foundNode1.RxBytes != 12345 || foundNode1.TxBytes != 67890 || foundNode1.LastSeenAt == 0 {
+		t.Fatalf("node1 sync fields not persisted: %+v", foundNode1)
+	}
+
+	// Unauthorized peers are excluded from sync.
+	resp, data = env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID+"/nodes/"+node2.NodeID, map[string]any{"authorized": false})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update node2 = %d %s", resp.StatusCode, data)
+	}
+	body, _ = json.Marshal(map[string]any{"endpoint": "203.0.113.10:51820", "listen_port": 51820, "rx_bytes": 1, "tx_bytes": 2})
+	req, _ = http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/vpn/sync", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+node1.NodeToken)
+	syncResp, err = syncClient.Do(req)
+	if err != nil {
+		t.Fatalf("sync2 request: %v", err)
+	}
+	syncData, _ = io.ReadAll(syncResp.Body)
+	syncResp.Body.Close()
+	if syncResp.StatusCode != http.StatusOK {
+		t.Fatalf("sync2 status = %d %s", syncResp.StatusCode, syncData)
+	}
+	if err := json.Unmarshal(syncData, &syncOut); err != nil {
+		t.Fatalf("decode sync2: %v", err)
+	}
+	if len(syncOut.Peers) != 0 {
+		t.Fatalf("sync2 peers = %+v, want empty after node2 unauthorized", syncOut.Peers)
+	}
+
+	// Invalid/missing node token rejected.
+	resp, _ = env.do(adminClient, http.MethodPost, "/api/v1/vpn/sync", map[string]any{"rx_bytes": 0})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("sync without bearer = %d, want 401", resp.StatusCode)
+	}
+	req, _ = http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/vpn/sync", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", "Bearer invalid-token")
+	syncResp, err = syncClient.Do(req)
+	if err != nil {
+		t.Fatalf("invalid sync request: %v", err)
+	}
+	syncResp.Body.Close()
+	if syncResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("sync invalid bearer = %d, want 401", syncResp.StatusCode)
+	}
+
+	// Single-use key works once, then is rejected.
+	_, singleKey := env.createKey(adminClient, orgA.ID, false)
+	_ = register(singleKey, "node-4", 4)
+	resp, data = env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+		"auth_key": singleKey, "public_key": wgPublicKey(5), "hostname": "node-5",
+	})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("reused single-use key status = %d (%s), want 401", resp.StatusCode, data)
+	}
+
+	// Revoked key is rejected.
+	revokedKey, revokedRaw := env.createKey(adminClient, orgA.ID, true)
+	resp, data = env.do(adminClient, http.MethodDelete, "/api/v1/orgs/"+orgA.ID+"/keys/"+revokedKey.ID, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke key = %d %s", resp.StatusCode, data)
+	}
+	resp, _ = env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+		"auth_key": revokedRaw, "public_key": wgPublicKey(6), "hostname": "node-6",
+	})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked key register status = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestReviewSecurityFixes(t *testing.T) {
+	env := newTestEnv(t)
+	sysAdmin := newClient(t)
+	_, orgA := env.setupAdmin(sysAdmin)
+
+	// 1. Deauthorized node must receive an empty peer list on sync.
+	_, rawKey := env.createKey(sysAdmin, orgA.ID, true)
+	reg := func(hostname string, seed byte) vpnRegisterResponse {
+		t.Helper()
+		resp, data := env.do(sysAdmin, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+			"auth_key":    rawKey,
+			"public_key":  wgPublicKey(seed),
+			"hostname":    hostname,
+			"listen_port": 51820,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s = %d %s", hostname, resp.StatusCode, data)
+		}
+		var out vpnRegisterResponse
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("decode register: %v", err)
+		}
+		return out
+	}
+	node1 := reg("n1", 21)
+	node2 := reg("n2", 22)
+
+	// Deauthorize node1; node1 syncing must NOT receive node2's info.
+	resp, data := env.do(sysAdmin, http.MethodPatch, "/api/v1/orgs/"+orgA.ID+"/nodes/"+node1.NodeID, map[string]any{"authorized": false})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("deauthorize node1 = %d %s", resp.StatusCode, data)
+	}
+	req, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/vpn/sync", bytes.NewReader([]byte(`{"listen_port":51820}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+node1.NodeToken)
+	syncResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("sync deauthorized node: %v", err)
+	}
+	syncData, _ := io.ReadAll(syncResp.Body)
+	syncResp.Body.Close()
+	if syncResp.StatusCode != http.StatusOK {
+		t.Fatalf("sync deauthorized status = %d %s", syncResp.StatusCode, syncData)
+	}
+	var syncOut vpnSyncResponse
+	if err := json.Unmarshal(syncData, &syncOut); err != nil {
+		t.Fatalf("decode sync: %v", err)
+	}
+	if syncOut.Authorized || len(syncOut.Peers) != 0 {
+		t.Fatalf("deauthorized node received authorized=%v peers=%+v, want false and empty", syncOut.Authorized, syncOut.Peers)
+	}
+
+	// 2. Single-use pre-auth key is NOT consumed when registration fails (duplicate public key).
+	_, singleKey := env.createKey(sysAdmin, orgA.ID, false)
+	resp, data = env.do(sysAdmin, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+		"auth_key":   singleKey,
+		"public_key": wgPublicKey(22), // duplicate of node2
+		"hostname":   "dup-node",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate pubkey register = %d %s, want 409", resp.StatusCode, data)
+	}
+	// Key must still work for a valid fresh public key.
+	resp, data = env.do(sysAdmin, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+		"auth_key":   singleKey,
+		"public_key": wgPublicKey(23),
+		"hostname":   "fresh-node",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("single-use key after rolled-back failure = %d %s, want 201", resp.StatusCode, data)
+	}
+
+	// 3. Invalid allowed_ips CIDR rejected with 400.
+	resp, data = env.do(sysAdmin, http.MethodPatch, "/api/v1/orgs/"+orgA.ID+"/nodes/"+node2.NodeID, map[string]any{
+		"allowed_ips": []string{"not-a-cidr"},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid allowed_ips status = %d %s, want 400", resp.StatusCode, data)
+	}
+
+	// 4. Org admin cannot escalate a user to owner or remove an owner.
+	orgAdminClient := env.createUserAndLogin("orgadmin", "orgadmin@example.com", "org admin strong passphrase")
+	otherClient := env.createUserAndLogin("otheruser", "other@example.com", "other user strong passphrase")
+	_ = otherClient
+	var orgAdminID, ownerID string
+	_ = env.st.DB().QueryRow(`SELECT id FROM users WHERE username = 'orgadmin'`).Scan(&orgAdminID)
+	_ = env.st.DB().QueryRow(`SELECT id FROM users WHERE username = 'admin'`).Scan(&ownerID)
+	if _, err := env.st.AddMember(env.ctx, orgA.ID, orgAdminID, "admin"); err != nil {
+		t.Fatalf("AddMember orgadmin: %v", err)
+	}
+	resp, data = env.do(orgAdminClient, http.MethodPost, "/api/v1/orgs/"+orgA.ID+"/members", map[string]string{
+		"identifier": "otheruser",
+		"role":       "owner",
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("org admin adding owner = %d %s, want 403", resp.StatusCode, data)
+	}
+	resp, data = env.do(orgAdminClient, http.MethodDelete, "/api/v1/orgs/"+orgA.ID+"/members/"+ownerID, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("org admin removing owner = %d %s, want 403", resp.StatusCode, data)
+	}
+}

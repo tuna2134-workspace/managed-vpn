@@ -1,0 +1,160 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/tuna2134-workspace/managed-vpn/internal/vpn"
+)
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `Usage:
+  vpnclient up --server <url> --auth-key <key> [--iface wg0] [--port 51820] [--endpoint host:port] [--state-dir /var/lib/managed-vpn] [--sync-interval 5s]
+  vpnclient down [--iface wg0]
+  vpnclient status [--iface wg0] [--state-dir /var/lib/managed-vpn]
+`)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "up":
+		err = runUp(os.Args[2:])
+	case "down":
+		err = runDown(os.Args[2:])
+	case "status":
+		err = runStatus(os.Args[2:])
+	case "-h", "--help", "help":
+		usage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", os.Args[1])
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vpnclient: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runUp(args []string) error {
+	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	var (
+		serverURL    string
+		authKey      string
+		hostname     string
+		iface        string
+		port         int
+		endpoint     string
+		stateDir     string
+		syncInterval time.Duration
+	)
+	fs.StringVar(&serverURL, "server", "", "control plane base URL")
+	fs.StringVar(&authKey, "auth-key", "", "pre-auth key for node registration")
+	fs.StringVar(&hostname, "hostname", "", "node hostname (defaults to system hostname)")
+	fs.StringVar(&iface, "iface", vpn.DefaultInterface, "WireGuard interface name")
+	fs.IntVar(&port, "port", vpn.DefaultListenPort, "WireGuard listen port")
+	fs.StringVar(&endpoint, "endpoint", "", "advertised endpoint host:port")
+	fs.StringVar(&stateDir, "state-dir", vpn.DefaultStateDir, "state directory")
+	fs.DurationVar(&syncInterval, "sync-interval", vpn.DefaultSyncInterval, "control plane sync interval")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if serverURL == "" {
+		return fmt.Errorf("--server is required")
+	}
+	if authKey == "" {
+		return fmt.Errorf("--auth-key is required")
+	}
+
+	cfg := vpn.DaemonConfig{
+		ServerURL:    serverURL,
+		AuthKey:      authKey,
+		Hostname:     hostname,
+		Interface:    iface,
+		ListenPort:   port,
+		Endpoint:     endpoint,
+		StateDir:     stateDir,
+		SyncInterval: syncInterval,
+		MTU:          vpn.DefaultMTU,
+	}
+	daemon := vpn.NewDaemon(
+		cfg,
+		vpn.NewNetlinkLinkManager(),
+		vpn.NewWireGuardManager(),
+		vpn.NewControlClient(serverURL),
+	)
+	daemon.Logf = log.Printf
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := daemon.Start(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func runDown(args []string) error {
+	fs := flag.NewFlagSet("down", flag.ContinueOnError)
+	iface := fs.String("iface", vpn.DefaultInterface, "WireGuard interface name")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	links := vpn.NewNetlinkLinkManager()
+	if err := links.DeleteLink(*iface); err != nil {
+		return err
+	}
+	return nil
+}
+
+type statusOutput struct {
+	Interface string     `json:"interface"`
+	State     *vpn.State `json:"state,omitempty"`
+	RxBytes   int64      `json:"rx_bytes"`
+	TxBytes   int64      `json:"tx_bytes"`
+	Error     string     `json:"error,omitempty"`
+}
+
+func runStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	iface := fs.String("iface", vpn.DefaultInterface, "WireGuard interface name")
+	stateDir := fs.String("state-dir", vpn.DefaultStateDir, "state directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	out := statusOutput{Interface: *iface}
+	st, err := vpn.LoadState(*stateDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	out.State = st
+
+	wg := vpn.NewWireGuardManager()
+	defer wg.Close()
+	rx, tx, statsErr := wg.DeviceStats(*iface)
+	if statsErr != nil {
+		out.Error = statsErr.Error()
+	} else {
+		out.RxBytes = rx
+		out.TxBytes = tx
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
+}

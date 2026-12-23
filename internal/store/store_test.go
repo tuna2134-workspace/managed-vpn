@@ -1,0 +1,1087 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func newTestStore(t *testing.T) *Store {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "managed-vpn-test.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	return s
+}
+
+func mustUser(t *testing.T, s *Store, username string) *User {
+	t.Helper()
+	u, err := s.CreateUser(context.Background(), username, username+"@example.com", "hash-"+username, false)
+	if err != nil {
+		t.Fatalf("CreateUser(%s): %v", username, err)
+	}
+	return u
+}
+
+func mustOrg(t *testing.T, s *Store, name, slug, cidr string) *Organization {
+	t.Helper()
+	o, err := s.CreateOrg(context.Background(), name, slug, cidr, "")
+	if err != nil {
+		t.Fatalf("CreateOrg(%s): %v", name, err)
+	}
+	return o
+}
+
+func mustNode(t *testing.T, s *Store, orgID, name string) *Node {
+	t.Helper()
+	n, err := s.RegisterNode(context.Background(), &Node{
+		OrgID:     orgID,
+		Hostname:  name + ".example.com",
+		Name:      name,
+		PublicKey: "pub-" + name,
+		TokenHash: "tok-" + name,
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode(%s): %v", name, err)
+	}
+	return n
+}
+
+func TestSchemaInitAndPragmas(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	var journalMode string
+	if err := s.DB().QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if strings.ToLower(journalMode) != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+
+	var busyTimeout int
+	if err := s.DB().QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Fatalf("busy_timeout = %d, want 5000", busyTimeout)
+	}
+
+	var foreignKeys int
+	if err := s.DB().QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", foreignKeys)
+	}
+
+	rows, err := s.DB().QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		t.Fatalf("query tables: %v", err)
+	}
+	defer rows.Close()
+	tables := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan table: %v", err)
+		}
+		tables[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows err: %v", err)
+	}
+	wantTables := []string{
+		"users", "sessions", "oidc_providers", "federated_identities",
+		"organizations", "org_members", "pre_auth_keys", "nodes", "audit_logs",
+	}
+	for _, table := range wantTables {
+		if !tables[table] {
+			t.Errorf("missing table %q", table)
+		}
+	}
+
+	var version int
+	if err := s.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if version != len(migrations) {
+		t.Errorf("user_version = %d, want %d", version, len(migrations))
+	}
+
+	// foreign_keys=ON must actually reject orphan child rows.
+	if _, err := s.CreateSession(ctx, &Session{
+		UserID: "does-not-exist", VerifierHash: "v", ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}); err == nil {
+		t.Fatal("expected foreign key violation creating session for missing user")
+	}
+}
+
+func TestInitAdminAndOrgAtomicAndDuplicate(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	const workers = 8
+	type result struct {
+		user *User
+		org  *Organization
+		err  error
+	}
+	results := make(chan result, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			u, o, err := s.InitAdminAndOrg(ctx,
+				fmt.Sprintf("admin%d", i), fmt.Sprintf("admin%d@example.com", i),
+				fmt.Sprintf("hash%d", i), fmt.Sprintf("Org %d", i))
+			results <- result{user: u, org: o, err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	successes := 0
+	for r := range results {
+		if r.err == nil {
+			successes++
+			if r.user == nil || r.org == nil {
+				t.Fatal("successful init returned nil user or org")
+			}
+			if !r.user.IsSystemAdmin {
+				t.Error("initial user is not system admin")
+			}
+		} else if !errors.Is(r.err, ErrAlreadyInitialized) {
+			t.Errorf("unexpected init error: %v", r.err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("successful inits = %d, want exactly 1", successes)
+	}
+
+	count, err := s.CountUsers(ctx)
+	if err != nil {
+		t.Fatalf("CountUsers: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("CountUsers = %d, want 1", count)
+	}
+	orgs, err := s.ListAllOrgs(ctx)
+	if err != nil {
+		t.Fatalf("ListAllOrgs: %v", err)
+	}
+	if len(orgs) != 1 {
+		t.Fatalf("orgs = %d, want 1", len(orgs))
+	}
+	if orgs[0].CIDR != "100.64.1.0/24" {
+		t.Errorf("initial org CIDR = %q, want 100.64.1.0/24", orgs[0].CIDR)
+	}
+
+	// Sequential retry must also fail.
+	if _, _, err := s.InitAdminAndOrg(ctx, "again", "again@example.com", "hash", "Again"); !errors.Is(err, ErrAlreadyInitialized) {
+		t.Fatalf("repeat init err = %v, want ErrAlreadyInitialized", err)
+	}
+
+	user, err := s.GetUserByIdentifier(ctx, "admin0@example.com")
+	if errors.Is(err, ErrNotFound) {
+		// Whichever admin won, a lookup of its username must work; find it from org owner.
+		members, listErr := s.ListMembers(ctx, orgs[0].ID)
+		if listErr != nil {
+			t.Fatalf("ListMembers: %v", listErr)
+		}
+		if len(members) != 1 || members[0].Role != "owner" {
+			t.Fatalf("unexpected owner membership: %+v", members)
+		}
+		user, err = s.GetUserByID(ctx, members[0].UserID)
+		if err != nil {
+			t.Fatalf("GetUserByID(owner): %v", err)
+		}
+	}
+	if user == nil {
+		t.Fatal("expected initial user")
+	}
+	if got, err := s.GetUserByIdentifier(ctx, user.Username); err != nil || got.ID != user.ID {
+		t.Fatalf("GetUserByIdentifier(username) = %+v, %v", got, err)
+	}
+}
+
+func TestOrgCreationAndCIDRAllocation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	o1 := mustOrg(t, s, "Acme Corp", "acme", "")
+	if o1.CIDR != "100.64.1.0/24" {
+		t.Errorf("first CIDR = %q, want 100.64.1.0/24", o1.CIDR)
+	}
+	if o1.DNSDomain != "acme.mesh" {
+		t.Errorf("dns_domain = %q, want acme.mesh", o1.DNSDomain)
+	}
+
+	// Empty slug is derived from the name.
+	o2 := mustOrg(t, s, "Beta Team", "", "")
+	if o2.Slug != "beta-team" {
+		t.Errorf("derived slug = %q, want beta-team", o2.Slug)
+	}
+	if o2.CIDR != "100.64.2.0/24" {
+		t.Errorf("second CIDR = %q, want 100.64.2.0/24", o2.CIDR)
+	}
+
+	o3 := mustOrg(t, s, "Custom", "custom", "10.55.0.7/24")
+	if o3.CIDR != "10.55.0.0/24" {
+		t.Errorf("normalized CIDR = %q, want 10.55.0.0/24", o3.CIDR)
+	}
+
+	o4 := mustOrg(t, s, "Delta", "delta", "")
+	if o4.CIDR != "100.64.3.0/24" {
+		t.Errorf("third auto CIDR = %q, want 100.64.3.0/24", o4.CIDR)
+	}
+
+	// Explicit duplicate slug fails.
+	if _, err := s.CreateOrg(ctx, "Dup", "delta", "", ""); err == nil {
+		t.Error("expected duplicate slug error")
+	}
+	// Invalid CIDR fails.
+	if _, err := s.CreateOrg(ctx, "Bad CIDR", "bad-cidr", "not-a-cidr", ""); err == nil {
+		t.Error("expected invalid CIDR error")
+	}
+
+	got, err := s.GetOrgByID(ctx, o1.ID)
+	if err != nil {
+		t.Fatalf("GetOrgByID: %v", err)
+	}
+	if got != nil && got.ID != o1.ID {
+		t.Errorf("GetOrgByID returned %+v", got)
+	}
+	bySlug, err := s.GetOrgBySlug(ctx, "acme")
+	if err != nil || bySlug.ID != o1.ID {
+		t.Fatalf("GetOrgBySlug = %+v, %v", bySlug, err)
+	}
+	if _, err := s.GetOrgByID(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetOrgByID(missing) err = %v, want ErrNotFound", err)
+	}
+
+	all, err := s.ListAllOrgs(ctx)
+	if err != nil || len(all) != 4 {
+		t.Fatalf("ListAllOrgs = %d, %v; want 4", len(all), err)
+	}
+}
+
+func TestOrgMembers(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	org := mustOrg(t, s, "Members Org", "members", "")
+	u1 := mustUser(t, s, "alice")
+	u2 := mustUser(t, s, "bob")
+
+	m, err := s.AddMember(ctx, org.ID, u1.ID, "owner")
+	if err != nil {
+		t.Fatalf("AddMember: %v", err)
+	}
+	if m.Role != "owner" || m.Username != "alice" || m.Email != "alice@example.com" {
+		t.Errorf("unexpected membership: %+v", m)
+	}
+	if _, err := s.AddMember(ctx, org.ID, u2.ID, "admin"); err != nil {
+		t.Fatalf("AddMember second: %v", err)
+	}
+	if _, err := s.AddMember(ctx, org.ID, u2.ID, "member"); err == nil {
+		t.Error("expected duplicate membership error")
+	}
+	if _, err := s.AddMember(ctx, org.ID, u2.ID, "superuser"); err == nil {
+		t.Error("expected invalid role error")
+	}
+
+	got, err := s.GetMembership(ctx, org.ID, u2.ID)
+	if err != nil || got.Role != "admin" {
+		t.Fatalf("GetMembership = %+v, %v", got, err)
+	}
+	orgs, err := s.ListUserOrgs(ctx, u1.ID)
+	if err != nil || len(orgs) != 1 || orgs[0].ID != org.ID {
+		t.Fatalf("ListUserOrgs = %+v, %v", orgs, err)
+	}
+
+	if err := s.UpdateMemberRole(ctx, org.ID, u2.ID, "member"); err != nil {
+		t.Fatalf("UpdateMemberRole: %v", err)
+	}
+	got, _ = s.GetMembership(ctx, org.ID, u2.ID)
+	if got.Role != "member" {
+		t.Errorf("role after update = %q, want member", got.Role)
+	}
+	if err := s.UpdateMemberRole(ctx, org.ID, "missing", "member"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("UpdateMemberRole missing err = %v, want ErrNotFound", err)
+	}
+
+	members, err := s.ListMembers(ctx, org.ID)
+	if err != nil || len(members) != 2 {
+		t.Fatalf("ListMembers = %+v, %v", members, err)
+	}
+	if err := s.RemoveMember(ctx, org.ID, u2.ID); err != nil {
+		t.Fatalf("RemoveMember: %v", err)
+	}
+	if _, err := s.GetMembership(ctx, org.ID, u2.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetMembership after remove err = %v, want ErrNotFound", err)
+	}
+	if err := s.RemoveMember(ctx, org.ID, u2.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second RemoveMember err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestMeshIPAllocationAndConcurrency(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	org := mustOrg(t, s, "Mesh Org", "mesh", "")
+
+	n1 := mustNode(t, s, org.ID, "node1")
+	n2 := mustNode(t, s, org.ID, "node2")
+	if n1.MeshIP != "100.64.1.1" {
+		t.Errorf("first mesh IP = %q, want 100.64.1.1", n1.MeshIP)
+	}
+	if n2.MeshIP != "100.64.1.2" {
+		t.Errorf("second mesh IP = %q, want 100.64.1.2", n2.MeshIP)
+	}
+	if !n1.Authorized {
+		t.Error("new node should be authorized by default")
+	}
+	if n1.AllowedIPs == nil || n1.Tags == nil {
+		t.Error("new node slices should be non-nil empty slices")
+	}
+	if n1.ListenPort != 51820 {
+		t.Errorf("default listen port = %d, want 51820", n1.ListenPort)
+	}
+
+	// Deleting releases the lowest free host address.
+	if err := s.DeleteNode(ctx, n1.ID); err != nil {
+		t.Fatalf("DeleteNode: %v", err)
+	}
+	n3 := mustNode(t, s, org.ID, "node3")
+	if n3.MeshIP != "100.64.1.1" {
+		t.Errorf("reused mesh IP = %q, want 100.64.1.1", n3.MeshIP)
+	}
+
+	// /30 has exactly two usable host addresses (.1 and .2).
+	smallOrg := mustOrg(t, s, "Small", "small", "10.9.0.0/30")
+	a := mustNode(t, s, smallOrg.ID, "small-a")
+	b := mustNode(t, s, smallOrg.ID, "small-b")
+	if a.MeshIP != "10.9.0.1" || b.MeshIP != "10.9.0.2" {
+		t.Errorf("small org IPs = %q, %q; want 10.9.0.1, 10.9.0.2", a.MeshIP, b.MeshIP)
+	}
+	if _, err := s.RegisterNode(ctx, &Node{
+		OrgID: smallOrg.ID, Hostname: "small-c", PublicKey: "pub-c", TokenHash: "tok-c",
+	}); !errors.Is(err, ErrNoAvailableMeshIP) {
+		t.Fatalf("exhausted /30 err = %v, want ErrNoAvailableMeshIP", err)
+	}
+
+	// Concurrent registration must yield unique addresses.
+	concOrg := mustOrg(t, s, "Concurrent", "concurrent", "100.64.50.0/24")
+	const workers = 16
+	type regResult struct {
+		node *Node
+		err  error
+	}
+	results := make(chan regResult, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			n, err := s.RegisterNode(ctx, &Node{
+				OrgID: concOrg.ID, Hostname: fmt.Sprintf("c%d", i),
+				PublicKey: fmt.Sprintf("pub-c%d", i), TokenHash: fmt.Sprintf("tok-c%d", i),
+			})
+			results <- regResult{node: n, err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	seen := map[string]bool{}
+	gotCount := 0
+	for r := range results {
+		if r.err != nil {
+			t.Fatalf("concurrent RegisterNode: %v", r.err)
+		}
+		gotCount++
+		if seen[r.node.MeshIP] {
+			t.Errorf("duplicate mesh IP allocated: %s", r.node.MeshIP)
+		}
+		seen[r.node.MeshIP] = true
+		if strings.HasSuffix(r.node.MeshIP, ".0") || strings.HasSuffix(r.node.MeshIP, ".255") {
+			t.Errorf("allocated network/broadcast IP: %s", r.node.MeshIP)
+		}
+		if !strings.HasPrefix(r.node.MeshIP, "100.64.50.") {
+			t.Errorf("IP outside org CIDR: %s", r.node.MeshIP)
+		}
+	}
+	if gotCount != workers {
+		t.Fatalf("registered %d nodes, want %d", gotCount, workers)
+	}
+}
+
+func TestPeerIsolationAndSync(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	orgA := mustOrg(t, s, "Org A", "org-a", "")
+	orgB := mustOrg(t, s, "Org B", "org-b", "")
+
+	a1 := mustNode(t, s, orgA.ID, "a1")
+	a2 := mustNode(t, s, orgA.ID, "a2")
+	a3 := mustNode(t, s, orgA.ID, "a3")
+	b1 := mustNode(t, s, orgB.ID, "b1")
+
+	// Unauthorize a2.
+	a2, err := s.GetNodeByID(ctx, a2.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(a2): %v", err)
+	}
+	a2.Authorized = false
+	a2.Tags = []string{"laptop", "lab"}
+	a2.AllowedIPs = []string{"192.168.10.0/24"}
+	if err := s.UpdateNode(ctx, a2); err != nil {
+		t.Fatalf("UpdateNode: %v", err)
+	}
+	a2, err = s.GetNodeByID(ctx, a2.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(a2 after update): %v", err)
+	}
+	if a2.Authorized || len(a2.Tags) != 2 || len(a2.AllowedIPs) != 1 {
+		t.Errorf("unexpected updated node: %+v", a2)
+	}
+
+	peers, err := s.ListActivePeersForNode(ctx, a1.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode: %v", err)
+	}
+	if len(peers) != 1 || peers[0].ID != a3.ID {
+		t.Fatalf("peers = %+v, want only a3", peers)
+	}
+
+	// Authorizing a2 adds it to peers.
+	a2.Authorized = true
+	if err := s.UpdateNode(ctx, a2); err != nil {
+		t.Fatalf("UpdateNode authorize: %v", err)
+	}
+	peers, err = s.ListActivePeersForNode(ctx, a1.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode: %v", err)
+	}
+	if len(peers) != 2 {
+		t.Fatalf("peers count = %d, want 2", len(peers))
+	}
+	for _, p := range peers {
+		if p.ID == a1.ID {
+			t.Error("peer list must exclude self")
+		}
+		if p.ID == b1.ID || p.OrgID != orgA.ID {
+			t.Errorf("peer leaked from another org: %+v", p)
+		}
+	}
+
+	// Org B peers are isolated to B.
+	peersB, err := s.ListActivePeersForNode(ctx, b1.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode(b1): %v", err)
+	}
+	if len(peersB) != 0 {
+		t.Fatalf("org B peers = %+v, want none", peersB)
+	}
+	if _, err := s.ListActivePeersForNode(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("peers missing node err = %v, want ErrNotFound", err)
+	}
+
+	// Sync updates endpoint/listen_port/counters/last_seen_at.
+	before := time.Now().Unix()
+	if err := s.UpdateNodeSync(ctx, a1.ID, "1.2.3.4:51820", 51821, 1000, 2000); err != nil {
+		t.Fatalf("UpdateNodeSync: %v", err)
+	}
+	updated, err := s.GetNodeByID(ctx, a1.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID after sync: %v", err)
+	}
+	if updated.Endpoint != "1.2.3.4:51820" || updated.ListenPort != 51821 ||
+		updated.RxBytes != 1000 || updated.TxBytes != 2000 || updated.LastSeenAt < before {
+		t.Errorf("sync fields not persisted: %+v", updated)
+	}
+
+	byToken, err := s.GetNodeByTokenHash(ctx, a1.TokenHash)
+	if err != nil || byToken.ID != a1.ID {
+		t.Fatalf("GetNodeByTokenHash = %+v, %v", byToken, err)
+	}
+	orgNodes, err := s.ListOrgNodes(ctx, orgA.ID)
+	if err != nil || len(orgNodes) != 3 {
+		t.Fatalf("ListOrgNodes(orgA) = %d, %v", len(orgNodes), err)
+	}
+	orgBNodes, err := s.ListOrgNodes(ctx, orgB.ID)
+	if err != nil || len(orgBNodes) != 1 {
+		t.Fatalf("ListOrgNodes(orgB) = %d, %v", len(orgBNodes), err)
+	}
+	if err := s.UpdateNodeSync(ctx, "missing", "", 0, 0, 0); !errors.Is(err, ErrNotFound) {
+		t.Errorf("UpdateNodeSync missing err = %v, want ErrNotFound", err)
+	}
+	if err := s.DeleteNode(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("DeleteNode missing err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSessionCRUDAndRevocation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	u1 := mustUser(t, s, "sessionuser1")
+	u2 := mustUser(t, s, "sessionuser2")
+	now := time.Now().Unix()
+
+	sess1, err := s.CreateSession(ctx, &Session{
+		UserID:       u1.ID,
+		VerifierHash: "verifier-1",
+		IPAddress:    "127.0.0.1",
+		UserAgent:    "test-agent",
+		ExpiresAt:    now + 3600,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if sess1.ID == "" {
+		t.Fatal("auto-generated session ID is empty")
+	}
+	if sess1.CreatedAt == 0 || sess1.LastSeenAt == 0 {
+		t.Fatalf("timestamps not populated: %+v", sess1)
+	}
+
+	got, err := s.GetSessionByID(ctx, sess1.ID)
+	if err != nil {
+		t.Fatalf("GetSessionByID: %v", err)
+	}
+	if got.VerifierHash != "verifier-1" || got.Revoked {
+		t.Errorf("unexpected session: %+v", got)
+	}
+
+	// Touch explicitly.
+	if err := s.TouchSession(ctx, sess1.ID, now+120); err != nil {
+		t.Fatalf("TouchSession: %v", err)
+	}
+	got, _ = s.GetSessionByID(ctx, sess1.ID)
+	if got.LastSeenAt != now+120 {
+		t.Errorf("last_seen_at = %d, want %d", got.LastSeenAt, now+120)
+	}
+
+	// Expired session is not active.
+	expired, err := s.CreateSession(ctx, &Session{
+		UserID: u1.ID, VerifierHash: "verifier-expired", ExpiresAt: now - 10,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession expired: %v", err)
+	}
+	active, err := s.ListActiveUserSessions(ctx, u1.ID, now)
+	if err != nil {
+		t.Fatalf("ListActiveUserSessions: %v", err)
+	}
+	if len(active) != 1 || active[0].ID != sess1.ID {
+		t.Fatalf("active sessions = %+v, want only sess1", active)
+	}
+	_ = expired
+
+	// Revoke specific session.
+	if err := s.RevokeSession(ctx, sess1.ID); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	got, _ = s.GetSessionByID(ctx, sess1.ID)
+	if !got.Revoked {
+		t.Error("session should be revoked")
+	}
+	if err := s.RevokeSession(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("RevokeSession missing err = %v, want ErrNotFound", err)
+	}
+
+	// Create several sessions for user1 plus one for user2.
+	mk := func(userID, name string) *Session {
+		t.Helper()
+		sess, err := s.CreateSession(ctx, &Session{
+			UserID: userID, VerifierHash: "verifier-" + name, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatalf("CreateSession(%s): %v", name, err)
+		}
+		return sess
+	}
+	k1 := mk(u1.ID, "keep")
+	o1 := mk(u1.ID, "other1")
+	o2 := mk(u1.ID, "other2")
+	otherUser := mk(u2.ID, "user2")
+
+	if err := s.RevokeOtherUserSessions(ctx, u1.ID, k1.ID); err != nil {
+		t.Fatalf("RevokeOtherUserSessions: %v", err)
+	}
+	for _, id := range []string{o1.ID, o2.ID} {
+		sess, _ := s.GetSessionByID(ctx, id)
+		if !sess.Revoked {
+			t.Errorf("session %s should be revoked", id)
+		}
+	}
+	for _, id := range []string{k1.ID, otherUser.ID} {
+		sess, _ := s.GetSessionByID(ctx, id)
+		if sess.Revoked {
+			t.Errorf("session %s should remain active", id)
+		}
+	}
+
+	if err := s.RevokeAllUserSessions(ctx, u1.ID); err != nil {
+		t.Fatalf("RevokeAllUserSessions: %v", err)
+	}
+	active, err = s.ListActiveUserSessions(ctx, u1.ID, now)
+	if err != nil || len(active) != 0 {
+		t.Fatalf("active after revoke all = %d, %v; want 0", len(active), err)
+	}
+	otherGot, _ := s.GetSessionByID(ctx, otherUser.ID)
+	if otherGot.Revoked {
+		t.Error("RevokeAllUserSessions must not affect other users")
+	}
+}
+
+func TestPreAuthKeys(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	user := mustUser(t, s, "keyowner")
+	org := mustOrg(t, s, "Keys Org", "keys", "")
+	otherOrg := mustOrg(t, s, "Other Keys Org", "other-keys", "")
+
+	key, err := s.CreatePreAuthKey(ctx, &PreAuthKey{
+		OrgID:     org.ID,
+		CreatedBy: user.ID,
+		KeyHash:   "hash-abc",
+		KeyPrefix: "mvn_abc12345",
+		Reusable:  true,
+		Ephemeral: true,
+		Tags:      []string{"prod", "edge"},
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("CreatePreAuthKey: %v", err)
+	}
+	if key.ID == "" || key.CreatedAt == 0 {
+		t.Fatalf("key not fully populated: %+v", key)
+	}
+
+	got, err := s.GetPreAuthKeyByHash(ctx, "hash-abc")
+	if err != nil {
+		t.Fatalf("GetPreAuthKeyByHash: %v", err)
+	}
+	if got.ID != key.ID || !got.Reusable || !got.Ephemeral || len(got.Tags) != 2 {
+		t.Errorf("unexpected key: %+v", got)
+	}
+
+	if err := s.IncrementUsed(ctx, key.ID); err != nil {
+		t.Fatalf("IncrementUsed: %v", err)
+	}
+	if err := s.IncrementUsed(ctx, key.ID); err != nil {
+		t.Fatalf("IncrementUsed second: %v", err)
+	}
+	got, _ = s.GetPreAuthKeyByHash(ctx, "hash-abc")
+	if got.UsedCount != 2 {
+		t.Errorf("used_count = %d, want 2", got.UsedCount)
+	}
+
+	// A minimal key defaults tags to an empty JSON array.
+	minKey, err := s.CreatePreAuthKey(ctx, &PreAuthKey{
+		OrgID: org.ID, CreatedBy: user.ID, KeyHash: "hash-min", KeyPrefix: "mvn_min",
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("CreatePreAuthKey minimal: %v", err)
+	}
+	if minKey.Tags == nil || len(minKey.Tags) != 0 {
+		t.Errorf("minimal key tags = %#v, want empty slice", minKey.Tags)
+	}
+	otherKey, err := s.CreatePreAuthKey(ctx, &PreAuthKey{
+		OrgID: otherOrg.ID, CreatedBy: user.ID, KeyHash: "hash-other", KeyPrefix: "mvn_other",
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("CreatePreAuthKey other org: %v", err)
+	}
+	_ = otherKey
+
+	keys, err := s.ListPreAuthKeysByOrg(ctx, org.ID)
+	if err != nil {
+		t.Fatalf("ListPreAuthKeysByOrg: %v", err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("org keys = %d, want 2", len(keys))
+	}
+	for _, k := range keys {
+		if k.OrgID != org.ID {
+			t.Errorf("key from wrong org: %+v", k)
+		}
+	}
+
+	// Duplicate hash fails.
+	if _, err := s.CreatePreAuthKey(ctx, &PreAuthKey{
+		OrgID: org.ID, CreatedBy: user.ID, KeyHash: "hash-abc", KeyPrefix: "x",
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}); err == nil {
+		t.Error("expected duplicate key hash error")
+	}
+	if _, err := s.CreatePreAuthKey(ctx, &PreAuthKey{OrgID: org.ID, CreatedBy: user.ID}); err == nil {
+		t.Error("expected missing key hash error")
+	}
+
+	if err := s.RevokePreAuthKey(ctx, key.ID); err != nil {
+		t.Fatalf("RevokePreAuthKey: %v", err)
+	}
+	got, _ = s.GetPreAuthKeyByHash(ctx, "hash-abc")
+	if !got.Revoked {
+		t.Error("key should be revoked")
+	}
+	if err := s.RevokePreAuthKey(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("RevokePreAuthKey missing err = %v, want ErrNotFound", err)
+	}
+	if err := s.IncrementUsed(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("IncrementUsed missing err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestUsersLoginTrackingAndIdentifiers(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	u, err := s.CreateUser(ctx, "alice", "Alice@Example.com", "password-hash", false)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if u.ID == "" || u.CreatedAt == 0 || u.UpdatedAt == 0 {
+		t.Fatalf("user not fully populated: %+v", u)
+	}
+	if _, err := s.CreateUser(ctx, "alice", "other@example.com", "x", false); err == nil {
+		t.Error("expected duplicate username error")
+	}
+	if _, err := s.CreateUser(ctx, "alice2", "Alice@Example.com", "x", false); err == nil {
+		t.Error("expected duplicate email error")
+	}
+
+	byID, err := s.GetUserByID(ctx, u.ID)
+	if err != nil || byID.Username != "alice" {
+		t.Fatalf("GetUserByID = %+v, %v", byID, err)
+	}
+	byName, err := s.GetUserByIdentifier(ctx, "alice")
+	if err != nil || byName.ID != u.ID {
+		t.Fatalf("GetUserByIdentifier(username) = %+v, %v", byName, err)
+	}
+	byEmail, err := s.GetUserByIdentifier(ctx, "Alice@Example.com")
+	if err != nil || byEmail.ID != u.ID {
+		t.Fatalf("GetUserByIdentifier(email) = %+v, %v", byEmail, err)
+	}
+	if _, err := s.GetUserByIdentifier(ctx, "nobody"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("identifier missing err = %v, want ErrNotFound", err)
+	}
+
+	if err := s.UpdatePassword(ctx, u.ID, "new-hash"); err != nil {
+		t.Fatalf("UpdatePassword: %v", err)
+	}
+	got, _ := s.GetUserByID(ctx, u.ID)
+	if got.PasswordHash != "new-hash" {
+		t.Errorf("password hash = %q, want new-hash", got.PasswordHash)
+	}
+	if err := s.UpdatePassword(ctx, "missing", "x"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("UpdatePassword missing err = %v, want ErrNotFound", err)
+	}
+
+	lockedUntil := time.Now().Add(30 * time.Second).Unix()
+	count, err := s.RecordFailedLogin(ctx, u.ID, lockedUntil)
+	if err != nil || count != 1 {
+		t.Fatalf("RecordFailedLogin = %d, %v; want 1", count, err)
+	}
+	count, err = s.RecordFailedLogin(ctx, u.ID, lockedUntil)
+	if err != nil || count != 2 {
+		t.Fatalf("RecordFailedLogin second = %d, %v; want 2", count, err)
+	}
+	got, _ = s.GetUserByID(ctx, u.ID)
+	if got.FailedLoginCount != 2 || got.LockedUntil != lockedUntil {
+		t.Errorf("failed login fields not persisted: %+v", got)
+	}
+	if _, err := s.RecordFailedLogin(ctx, "missing", 0); !errors.Is(err, ErrNotFound) {
+		t.Errorf("RecordFailedLogin missing err = %v, want ErrNotFound", err)
+	}
+	if err := s.ResetFailedLogin(ctx, u.ID); err != nil {
+		t.Fatalf("ResetFailedLogin: %v", err)
+	}
+	got, _ = s.GetUserByID(ctx, u.ID)
+	if got.FailedLoginCount != 0 || got.LockedUntil != 0 {
+		t.Errorf("failed login not reset: %+v", got)
+	}
+
+	// OIDC-only user with NULL password_hash scans as empty string.
+	oidcUser, err := s.CreateUser(ctx, "oidconly", "oidc@example.com", "", false)
+	if err != nil {
+		t.Fatalf("CreateUser oidc: %v", err)
+	}
+	got, _ = s.GetUserByID(ctx, oidcUser.ID)
+	if got.PasswordHash != "" {
+		t.Errorf("oidc user password hash = %q, want empty", got.PasswordHash)
+	}
+	// Clearing a password sets NULL.
+	if err := s.UpdatePassword(ctx, u.ID, ""); err != nil {
+		t.Fatalf("UpdatePassword clear: %v", err)
+	}
+	got, _ = s.GetUserByID(ctx, u.ID)
+	if got.PasswordHash != "" {
+		t.Errorf("cleared password hash = %q, want empty", got.PasswordHash)
+	}
+
+	n, err := s.CountUsers(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("CountUsers = %d, %v; want 2", n, err)
+	}
+}
+
+func TestOIDCProvidersAndFederatedIdentities(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	user := mustUser(t, s, "oidcuser")
+	org := mustOrg(t, s, "OIDC Org", "oidc", "")
+
+	p1, err := s.CreateOIDCProvider(ctx, &OIDCProvider{
+		Name:                 "Provider One",
+		IssuerURL:            "https://idp.example.com",
+		ClientID:             "client-1",
+		ClientSecret:         "secret-1",
+		AllowJITProvisioning: true,
+		DefaultOrgID:         org.ID,
+		Enabled:              true,
+	})
+	if err != nil {
+		t.Fatalf("CreateOIDCProvider: %v", err)
+	}
+	if p1.ID == "" || p1.Scopes != "openid profile email" || p1.CreatedAt == 0 {
+		t.Fatalf("provider defaults not applied: %+v", p1)
+	}
+	p2, err := s.CreateOIDCProvider(ctx, &OIDCProvider{
+		Name: "Provider Two", IssuerURL: "https://idp2.example.com",
+		ClientID: "client-2", ClientSecret: "secret-2", Enabled: false,
+	})
+	if err != nil {
+		t.Fatalf("CreateOIDCProvider p2: %v", err)
+	}
+	if _, err := s.CreateOIDCProvider(ctx, &OIDCProvider{
+		Name: "Dup", IssuerURL: "https://idp.example.com", ClientID: "c", ClientSecret: "s",
+	}); err == nil {
+		t.Error("expected duplicate issuer URL error")
+	}
+
+	got, err := s.GetOIDCProviderByID(ctx, p1.ID)
+	if err != nil || got.ClientSecret != "secret-1" || got.DefaultOrgID != org.ID || !got.AllowJITProvisioning {
+		t.Fatalf("GetOIDCProviderByID = %+v, %v", got, err)
+	}
+	byIssuer, err := s.GetOIDCProviderByIssuer(ctx, "https://idp.example.com")
+	if err != nil || byIssuer.ID != p1.ID {
+		t.Fatalf("GetOIDCProviderByIssuer = %+v, %v", byIssuer, err)
+	}
+	all, err := s.ListOIDCProviders(ctx)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListOIDCProviders = %d, %v", len(all), err)
+	}
+	enabled, err := s.ListEnabledOIDCProviders(ctx)
+	if err != nil || len(enabled) != 1 || enabled[0].ID != p1.ID {
+		t.Fatalf("ListEnabledOIDCProviders = %+v, %v", enabled, err)
+	}
+
+	// Update disables p1.
+	p1.Enabled = false
+	p1.Name = "Provider One Updated"
+	if err := s.UpdateOIDCProvider(ctx, p1); err != nil {
+		t.Fatalf("UpdateOIDCProvider: %v", err)
+	}
+	got, _ = s.GetOIDCProviderByID(ctx, p1.ID)
+	if got.Enabled || got.Name != "Provider One Updated" {
+		t.Errorf("provider update not persisted: %+v", got)
+	}
+	enabled, _ = s.ListEnabledOIDCProviders(ctx)
+	if len(enabled) != 0 {
+		t.Errorf("enabled providers = %d, want 0", len(enabled))
+	}
+	p1.Enabled = true
+	if err := s.UpdateOIDCProvider(ctx, p1); err != nil {
+		t.Fatalf("UpdateOIDCProvider re-enable: %v", err)
+	}
+
+	fi, err := s.CreateFederatedIdentity(ctx, &FederatedIdentity{
+		UserID: user.ID, ProviderID: p1.ID, Issuer: "https://idp.example.com",
+		Subject: "sub-123", Email: "oidc@example.com",
+	})
+	if err != nil {
+		t.Fatalf("CreateFederatedIdentity: %v", err)
+	}
+	if fi.ID == "" || fi.CreatedAt == 0 {
+		t.Fatalf("identity not populated: %+v", fi)
+	}
+	found, err := s.GetFederatedIdentityByIssuerSub(ctx, "https://idp.example.com", "sub-123")
+	if err != nil || found.ID != fi.ID {
+		t.Fatalf("GetFederatedIdentityByIssuerSub = %+v, %v", found, err)
+	}
+	if _, err := s.GetByIssuerSub(ctx, "https://idp.example.com", "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetByIssuerSub missing err = %v, want ErrNotFound", err)
+	}
+	if _, err := s.CreateFederatedIdentity(ctx, &FederatedIdentity{
+		UserID: user.ID, ProviderID: p1.ID, Issuer: "https://idp.example.com", Subject: "sub-123",
+	}); err == nil {
+		t.Error("expected duplicate (issuer, subject) error")
+	}
+	list, err := s.ListFederatedIdentitiesByUser(ctx, user.ID)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListFederatedIdentitiesByUser = %+v, %v", list, err)
+	}
+	listAlias, err := s.ListByUser(ctx, user.ID)
+	if err != nil || len(listAlias) != 1 {
+		t.Fatalf("ListByUser = %+v, %v", listAlias, err)
+	}
+
+	if err := s.DeleteFederatedIdentity(ctx, fi.ID); err != nil {
+		t.Fatalf("DeleteFederatedIdentity: %v", err)
+	}
+	if err := s.DeleteFederatedIdentity(ctx, fi.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second DeleteFederatedIdentity err = %v, want ErrNotFound", err)
+	}
+
+	// Deleting a provider cascades to its federated identities.
+	fi2, err := s.CreateFederatedIdentity(ctx, &FederatedIdentity{
+		UserID: user.ID, ProviderID: p1.ID, Issuer: "https://idp.example.com", Subject: "sub-456",
+	})
+	if err != nil {
+		t.Fatalf("CreateFederatedIdentity 2: %v", err)
+	}
+	if err := s.DeleteOIDCProvider(ctx, p1.ID); err != nil {
+		t.Fatalf("DeleteOIDCProvider: %v", err)
+	}
+	if _, err := s.GetFederatedIdentityByIssuerSub(ctx, fi2.Issuer, fi2.Subject); !errors.Is(err, ErrNotFound) {
+		t.Errorf("identity should be cascade-deleted, err = %v", err)
+	}
+	if err := s.DeleteOIDCProvider(ctx, p2.ID); err != nil {
+		t.Fatalf("DeleteOIDCProvider p2: %v", err)
+	}
+	if err := s.DeleteOIDCProvider(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("DeleteOIDCProvider missing err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestAuditLogs(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	entries := []*AuditLog{
+		{EventType: "login_failed", IPAddress: "127.0.0.1", Detail: "bad password", CreatedAt: 100},
+		{ActorUserID: "user-1", SessionHash: "abc123", EventType: "login_success", IPAddress: "127.0.0.2", Detail: "", CreatedAt: 200},
+		{EventType: "logout", IPAddress: "127.0.0.3", Detail: "bye", CreatedAt: 300},
+	}
+	for _, e := range entries {
+		if err := s.InsertAuditLog(ctx, e); err != nil {
+			t.Fatalf("InsertAuditLog: %v", err)
+		}
+		if e.ID == "" {
+			t.Error("audit log ID not populated")
+		}
+	}
+	if err := s.InsertAuditLog(ctx, nil); err == nil {
+		t.Error("expected nil audit log error")
+	}
+	autoTime := &AuditLog{EventType: "auto_time", IPAddress: "127.0.0.4"}
+	if err := s.InsertAuditLog(ctx, autoTime); err != nil {
+		t.Fatalf("InsertAuditLog auto time: %v", err)
+	}
+	if autoTime.CreatedAt == 0 {
+		t.Error("audit log CreatedAt not populated")
+	}
+
+	recent, err := s.ListRecentAuditLogs(ctx, 2)
+	if err != nil {
+		t.Fatalf("ListRecentAuditLogs: %v", err)
+	}
+	if len(recent) != 2 {
+		t.Fatalf("recent len = %d, want 2", len(recent))
+	}
+	// auto_time has current timestamp and should be first; 300 second.
+	if recent[0].EventType != "auto_time" || recent[1].EventType != "logout" {
+		t.Errorf("unexpected ordering: %+v", recent)
+	}
+	if recent[1].ActorUserID != "" || recent[1].SessionHash != "" {
+		t.Errorf("expected empty optional fields: %+v", recent[1])
+	}
+
+	all, err := s.ListRecentAuditLogs(ctx, 100)
+	if err != nil || len(all) != 4 {
+		t.Fatalf("all audit logs = %d, %v; want 4", len(all), err)
+	}
+	found := false
+	for _, l := range all {
+		if l.EventType == "login_success" && l.ActorUserID == "user-1" && l.SessionHash == "abc123" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("did not find login_success audit entry with actor/session hash")
+	}
+}
+
+func TestSecretsOmittedFromJSON(t *testing.T) {
+	cases := []struct {
+		name      string
+		value     any
+		forbidden []string
+	}{
+		{
+			name:      "user",
+			value:     User{PasswordHash: "super-secret-hash"},
+			forbidden: []string{"PasswordHash", "password_hash", "super-secret-hash"},
+		},
+		{
+			name:      "session",
+			value:     Session{VerifierHash: "super-secret-verifier"},
+			forbidden: []string{"VerifierHash", "verifier_hash", "super-secret-verifier"},
+		},
+		{
+			name:      "oidc provider",
+			value:     OIDCProvider{ClientSecret: "super-secret-client"},
+			forbidden: []string{"ClientSecret", "client_secret", "super-secret-client"},
+		},
+		{
+			name:      "pre-auth key",
+			value:     PreAuthKey{KeyHash: "super-secret-keyhash"},
+			forbidden: []string{"KeyHash", "key_hash", "super-secret-keyhash"},
+		},
+		{
+			name:      "node",
+			value:     Node{TokenHash: "super-secret-tokenhash"},
+			forbidden: []string{"TokenHash", "token_hash", "super-secret-tokenhash"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := json.Marshal(tc.value)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			out := string(b)
+			for _, needle := range tc.forbidden {
+				if strings.Contains(out, needle) {
+					t.Errorf("JSON %s contains forbidden %q", out, needle)
+				}
+			}
+		})
+	}
+}
