@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"sort"
 	"strings"
@@ -45,11 +46,12 @@ type Daemon struct {
 	state      *State
 	privateKey wgtypes.Key
 
-	configured bool
-	hasPeers   bool
-	lastPeers  []PeerConfig
-	hasRoutes  bool
-	lastRoutes []string
+	forwardingEnabled bool
+	configured        bool
+	hasPeers          bool
+	lastPeers         []PeerConfig
+	hasRoutes         bool
+	lastRoutes        []string
 }
 
 // NewDaemon creates a Daemon with the given dependencies and config.
@@ -86,6 +88,20 @@ func (d *Daemon) logf(format string, args ...any) {
 	if d.Logf != nil {
 		d.Logf(format, args...)
 	}
+}
+
+// ensureIPForwarding enables IPv4 forwarding once when the node operates as a
+// hub. Failures (for example read-only /proc/sys in containers) are logged and
+// non-fatal, since the host may already have forwarding enabled.
+func (d *Daemon) ensureIPForwarding(isHub bool) {
+	if !isHub || d.forwardingEnabled {
+		return
+	}
+	if err := d.Links.EnableIPForwarding(); err != nil {
+		d.logf("warning: failed to enable IPv4 forwarding for hub mode: %v", err)
+		return
+	}
+	d.forwardingEnabled = true
 }
 
 // CurrentState returns a copy of the daemon's current persisted state, or nil
@@ -149,16 +165,19 @@ func (d *Daemon) Start(ctx context.Context) error {
 			return fmt.Errorf("registration response missing node id, token, or mesh ip")
 		}
 		state = &State{
-			NodeID:    resp.NodeID,
-			NodeToken: resp.NodeToken,
-			MeshIP:    resp.MeshIP,
-			OrgCIDR:   resp.OrgCIDR,
-			DNSDomain: resp.DNSDomain,
+			NodeID:       resp.NodeID,
+			NodeToken:    resp.NodeToken,
+			MeshIP:       resp.MeshIP,
+			OrgCIDR:      resp.OrgCIDR,
+			DNSDomain:    resp.DNSDomain,
+			TopologyMode: resp.TopologyMode,
+			IsHub:        resp.IsHub,
 		}
 		if err := SaveState(cfg.StateDir, state); err != nil {
 			return fmt.Errorf("save state: %w", err)
 		}
 		registerPeers = resp.Peers
+		d.ensureIPForwarding(resp.IsHub)
 	}
 	d.state = state
 
@@ -281,10 +300,15 @@ func routesFor(orgCIDR string, peers []PeerConfig, authorized bool) []string {
 		if cidr == "" {
 			return
 		}
-		if _, ok := seen[cidr]; ok {
+		_, ipn, err := net.ParseCIDR(cidr)
+		if err != nil {
 			return
 		}
-		seen[cidr] = struct{}{}
+		normalized := (&net.IPNet{IP: ipn.IP.Mask(ipn.Mask), Mask: ipn.Mask}).String()
+		if _, ok := seen[normalized]; ok {
+			return
+		}
+		seen[normalized] = struct{}{}
 	}
 	add(orgCIDR)
 	for _, p := range peers {
@@ -382,11 +406,21 @@ func (d *Daemon) syncOnce(ctx context.Context) error {
 		d.state.OrgCIDR = resp.OrgCIDR
 		stateChanged = true
 	}
+	if resp.TopologyMode != "" && resp.TopologyMode != d.state.TopologyMode {
+		d.state.TopologyMode = resp.TopologyMode
+		stateChanged = true
+	}
+	if resp.IsHub != d.state.IsHub {
+		d.state.IsHub = resp.IsHub
+		stateChanged = true
+	}
 	if stateChanged {
 		if err := SaveState(d.Config.StateDir, d.state); err != nil {
 			return fmt.Errorf("save updated state: %w", err)
 		}
 	}
+
+	d.ensureIPForwarding(resp.IsHub)
 
 	if err := d.applySnapshot(resp.Peers, d.state.OrgCIDR, resp.Authorized); err != nil {
 		return err

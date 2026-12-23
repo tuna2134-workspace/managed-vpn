@@ -782,6 +782,306 @@ func TestPreAuthKeysVPNRegisterAndSyncPeers(t *testing.T) {
 	}
 }
 
+func TestHubSpokeTopologyAPI(t *testing.T) {
+	env := newTestEnv(t)
+	adminClient := newClient(t)
+	_, orgA := env.setupAdmin(adminClient)
+	orgB := env.createOrg(adminClient, "Beta", "beta")
+
+	// PATCH /api/v1/orgs/{orgId} switches topology (and optional name).
+	resp, data := env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID, map[string]any{
+		"name":          "Acme Hub",
+		"topology_mode": "hub-spoke",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update org = %d %s", resp.StatusCode, data)
+	}
+	var updatedOrg store.Organization
+	if err := json.Unmarshal(data, &updatedOrg); err != nil {
+		t.Fatalf("decode updated org: %v", err)
+	}
+	if updatedOrg.TopologyMode != "hub-spoke" || updatedOrg.Name != "Acme Hub" {
+		t.Fatalf("updated org = %+v, want hub-spoke and renamed", updatedOrg)
+	}
+	resp, data = env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID, map[string]any{
+		"name": "Acme Hub 2",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update org name only = %d %s", resp.StatusCode, data)
+	}
+	if err := json.Unmarshal(data, &updatedOrg); err != nil || updatedOrg.TopologyMode != "hub-spoke" || updatedOrg.Name != "Acme Hub 2" {
+		t.Fatalf("name-only org update = %+v, err = %v", updatedOrg, err)
+	}
+	resp, data = env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID, map[string]any{
+		"topology_mode": "star",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid topology_mode = %d %s, want 400", resp.StatusCode, data)
+	}
+
+	// Org-member (non-admin) cannot update the organization.
+	memberClient := env.createUserAndLogin("topologymember", "topologymember@example.com", "topology member strong password")
+	var memberID string
+	if err := env.st.DB().QueryRow(`SELECT id FROM users WHERE username = 'topologymember'`).Scan(&memberID); err != nil {
+		t.Fatalf("query member: %v", err)
+	}
+	if _, err := env.st.AddMember(env.ctx, orgA.ID, memberID, "member"); err != nil {
+		t.Fatalf("AddMember member: %v", err)
+	}
+	resp, data = env.do(memberClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID, map[string]any{
+		"topology_mode": "mesh",
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("member update org = %d %s, want 403", resp.StatusCode, data)
+	}
+
+	_, rawKeyA := env.createKey(adminClient, orgA.ID, true)
+	_, rawKeyB := env.createKey(adminClient, orgB.ID, true)
+	register := func(key, hostname string, seed byte) vpnRegisterResponse {
+		t.Helper()
+		resp, data := env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+			"auth_key":    key,
+			"public_key":  wgPublicKey(seed),
+			"hostname":    hostname,
+			"listen_port": 51820,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s = %d %s", hostname, resp.StatusCode, data)
+		}
+		var out vpnRegisterResponse
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("decode register %s: %v", hostname, err)
+		}
+		return out
+	}
+	hub1 := register(rawKeyA, "hub-1", 31)
+	if hub1.TopologyMode != "hub-spoke" || hub1.IsHub {
+		t.Fatalf("register response topology = %+v, want hub-spoke and is_hub false", hub1)
+	}
+	hub2 := register(rawKeyA, "hub-2", 32)
+	pinned := register(rawKeyA, "pinned-spoke", 33)
+	unpinned := register(rawKeyA, "unpinned-spoke", 34)
+	orgBHub := register(rawKeyB, "org-b-hub", 35)
+
+	patchNode := func(nodeID string, body map[string]any) (int, []byte, store.Node) {
+		t.Helper()
+		resp, data := env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID+"/nodes/"+nodeID, body)
+		var n store.Node
+		if resp.StatusCode == http.StatusOK {
+			if err := json.Unmarshal(data, &n); err != nil {
+				t.Fatalf("decode node patch: %v (%s)", err, data)
+			}
+		}
+		return resp.StatusCode, data, n
+	}
+	// Promote nodes to hubs.
+	status, data, gotHub1 := patchNode(hub1.NodeID, map[string]any{"is_hub": true})
+	if status != http.StatusOK || !gotHub1.IsHub || gotHub1.HubNodeID != "" {
+		t.Fatalf("promote hub1 = %d %s (%+v)", status, data, gotHub1)
+	}
+	status, data, gotHub2 := patchNode(hub2.NodeID, map[string]any{"is_hub": true})
+	if status != http.StatusOK || !gotHub2.IsHub {
+		t.Fatalf("promote hub2 = %d %s", status, data)
+	}
+	// Promote the org B node in its own organization.
+	resp, data = env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgB.ID+"/nodes/"+orgBHub.NodeID, map[string]any{"is_hub": true})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("promote org B hub = %d %s", resp.StatusCode, data)
+	}
+
+	// Pin spoke to hub and validate invalid hub_node_id cases.
+	status, data, gotPinned := patchNode(pinned.NodeID, map[string]any{"hub_node_id": hub1.NodeID})
+	if status != http.StatusOK || gotPinned.HubNodeID != hub1.NodeID {
+		t.Fatalf("pin spoke = %d %s (%+v)", status, data, gotPinned)
+	}
+	for _, tc := range []struct {
+		name string
+		node string
+		body map[string]any
+	}{
+		{"self pin", pinned.NodeID, map[string]any{"hub_node_id": pinned.NodeID}},
+		{"non-hub pin", pinned.NodeID, map[string]any{"hub_node_id": unpinned.NodeID}},
+		{"cross-org pin", pinned.NodeID, map[string]any{"hub_node_id": orgBHub.NodeID}},
+		{"hub pinned to hub", hub1.NodeID, map[string]any{"hub_node_id": hub2.NodeID}},
+		{"hub with pin on promote", hub1.NodeID, map[string]any{"is_hub": true, "hub_node_id": hub2.NodeID}},
+	} {
+		status, data, _ := patchNode(tc.node, tc.body)
+		if status != http.StatusBadRequest {
+			t.Fatalf("%s = %d %s, want 400", tc.name, status, data)
+		}
+	}
+
+	// Promoting a pinned spoke to hub automatically clears its hub_node_id.
+	status, data, _ = patchNode(unpinned.NodeID, map[string]any{"hub_node_id": hub1.NodeID})
+	if status != http.StatusOK {
+		t.Fatalf("pin unpinned node = %d %s", status, data)
+	}
+	status, data, promoted := patchNode(unpinned.NodeID, map[string]any{"is_hub": true})
+	if status != http.StatusOK || !promoted.IsHub || promoted.HubNodeID != "" {
+		t.Fatalf("promote pinned node = %d %s (%+v)", status, data, promoted)
+	}
+	status, data, demoted := patchNode(unpinned.NodeID, map[string]any{"is_hub": false})
+	if status != http.StatusOK || demoted.IsHub || demoted.HubNodeID != "" {
+		t.Fatalf("demote promoted node = %d %s (%+v)", status, data, demoted)
+	}
+
+	// Set extra AllowedIPs (with an overlapping CIDR) and deterministic hub order.
+	for _, patch := range []struct {
+		nodeID  string
+		allowed []string
+	}{
+		{hub1.NodeID, []string{"10.1.0.0/24", "10.99.0.0/24"}},
+		{hub2.NodeID, []string{"10.2.0.0/24", "10.99.0.0/24"}},
+		{pinned.NodeID, []string{"10.10.0.0/24"}},
+		{unpinned.NodeID, []string{"10.30.0.0/24"}},
+	} {
+		status, data, _ := patchNode(patch.nodeID, map[string]any{"allowed_ips": patch.allowed})
+		if status != http.StatusOK {
+			t.Fatalf("set allowed_ips for %s = %d %s", patch.nodeID, status, data)
+		}
+	}
+	if _, err := env.st.DB().Exec(`UPDATE nodes SET created_at = 100 WHERE id = ?`, hub1.NodeID); err != nil {
+		t.Fatalf("set hub1 created_at: %v", err)
+	}
+	if _, err := env.st.DB().Exec(`UPDATE nodes SET created_at = 200 WHERE id = ?`, hub2.NodeID); err != nil {
+		t.Fatalf("set hub2 created_at: %v", err)
+	}
+
+	syncNode := func(token string) vpnSyncResponse {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"listen_port": 51820})
+		req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/vpn/sync", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new sync request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("sync request: %v", err)
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("sync status = %d, body = %s", resp.StatusCode, data)
+		}
+		var out vpnSyncResponse
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("decode sync: %v", err)
+		}
+		return out
+	}
+	peerByID := func(peers []peerConfig) map[string]peerConfig {
+		t.Helper()
+		out := make(map[string]peerConfig, len(peers))
+		for _, p := range peers {
+			out[p.NodeID] = p
+		}
+		return out
+	}
+	contains := func(values []string, want string) bool {
+		for _, v := range values {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Hub sync: topology info, other hubs, spokes pinned to it, unpinned spokes.
+	hub1Sync := syncNode(hub1.NodeToken)
+	if hub1Sync.TopologyMode != "hub-spoke" || !hub1Sync.IsHub {
+		t.Fatalf("hub1 sync topology = %+v, want hub-spoke/is_hub", hub1Sync)
+	}
+	if len(hub1Sync.Peers) != 3 {
+		t.Fatalf("hub1 sync peers = %+v, want hub2, pinned, unpinned", hub1Sync.Peers)
+	}
+	hub1Peers := peerByID(hub1Sync.Peers)
+	if _, ok := hub1Peers[hub2.NodeID]; !ok {
+		t.Error("hub1 sync missing hub2")
+	}
+	if p, ok := hub1Peers[pinned.NodeID]; !ok || !contains(p.AllowedIPs, "10.10.0.0/24") {
+		t.Errorf("hub1 sync pinned peer = %+v, ok=%v", p, ok)
+	}
+	if p, ok := hub1Peers[unpinned.NodeID]; !ok || !contains(p.AllowedIPs, "10.30.0.0/24") {
+		t.Errorf("hub1 sync unpinned peer = %+v, ok=%v", p, ok)
+	}
+	if _, ok := hub1Peers[hub1.NodeID]; ok {
+		t.Error("hub1 sync must exclude self")
+	}
+
+	// Pinned spoke sync: only its hub, with org CIDR and all other extras.
+	pinnedSync := syncNode(pinned.NodeToken)
+	if pinnedSync.TopologyMode != "hub-spoke" || pinnedSync.IsHub {
+		t.Fatalf("pinned sync topology = %+v, want hub-spoke/spoke", pinnedSync)
+	}
+	if len(pinnedSync.Peers) != 1 || pinnedSync.Peers[0].NodeID != hub1.NodeID {
+		t.Fatalf("pinned sync peers = %+v, want only hub1", pinnedSync.Peers)
+	}
+	pinnedAllowed := pinnedSync.Peers[0].AllowedIPs
+	if !contains(pinnedAllowed, orgA.CIDR) {
+		t.Errorf("pinned sync hub AllowedIPs missing org CIDR %q: %v", orgA.CIDR, pinnedAllowed)
+	}
+	for _, want := range []string{"10.1.0.0/24", "10.2.0.0/24", "10.99.0.0/24", "10.30.0.0/24"} {
+		if !contains(pinnedAllowed, want) {
+			t.Errorf("pinned sync hub AllowedIPs missing %q: %v", want, pinnedAllowed)
+		}
+	}
+	if contains(pinnedAllowed, "10.10.0.0/24") {
+		t.Errorf("pinned sync must exclude self extra CIDR: %v", pinnedAllowed)
+	}
+	seenPinned := map[string]int{}
+	for _, cidr := range pinnedAllowed {
+		seenPinned[cidr]++
+	}
+	for cidr, count := range seenPinned {
+		if count != 1 {
+			t.Errorf("pinned sync AllowedIPs duplicate %q (%d)", cidr, count)
+		}
+	}
+
+	// Unpinned spoke sync: all hubs with no duplicate exact CIDR across peers.
+	unpinnedSync := syncNode(unpinned.NodeToken)
+	if unpinnedSync.TopologyMode != "hub-spoke" || unpinnedSync.IsHub {
+		t.Fatalf("unpinned sync topology = %+v, want hub-spoke/spoke", unpinnedSync)
+	}
+	if len(unpinnedSync.Peers) != 2 {
+		t.Fatalf("unpinned sync peers = %+v, want two hubs", unpinnedSync.Peers)
+	}
+	if unpinnedSync.Peers[0].NodeID != hub1.NodeID || unpinnedSync.Peers[1].NodeID != hub2.NodeID {
+		t.Fatalf("unpinned sync hub order = [%s,%s], want hub1 then hub2",
+			unpinnedSync.Peers[0].NodeID, unpinnedSync.Peers[1].NodeID)
+	}
+	primaryAllowed := unpinnedSync.Peers[0].AllowedIPs
+	secondaryAllowed := unpinnedSync.Peers[1].AllowedIPs
+	if !contains(primaryAllowed, orgA.CIDR) {
+		t.Errorf("primary hub AllowedIPs missing org CIDR: %v", primaryAllowed)
+	}
+	if contains(secondaryAllowed, orgA.CIDR) {
+		t.Errorf("secondary hub must not receive org CIDR: %v", secondaryAllowed)
+	}
+	if !contains(primaryAllowed, "10.1.0.0/24") || !contains(primaryAllowed, "10.10.0.0/24") {
+		t.Errorf("primary hub AllowedIPs missing unassigned extras: %v", primaryAllowed)
+	}
+	for _, want := range []string{"10.2.0.0/24", "10.99.0.0/24"} {
+		if !contains(secondaryAllowed, want) {
+			t.Errorf("secondary hub AllowedIPs missing %q: %v", want, secondaryAllowed)
+		}
+	}
+	acrossPeers := map[string]int{}
+	for _, peer := range unpinnedSync.Peers {
+		for _, cidr := range peer.AllowedIPs {
+			acrossPeers[cidr]++
+		}
+	}
+	for cidr, count := range acrossPeers {
+		if count != 1 {
+			t.Errorf("CIDR %q duplicated across unpinned sync peers (%d)", cidr, count)
+		}
+	}
+	_ = adminClient
+}
+
 func TestReviewSecurityFixes(t *testing.T) {
 	env := newTestEnv(t)
 	sysAdmin := newClient(t)

@@ -6,6 +6,7 @@ import {
   Flex,
   Heading,
   Input,
+  NativeSelect,
   Spinner,
   Table,
   Text,
@@ -167,14 +168,17 @@ function AddMachineDialog({
 }
 
 export function MachinesPage() {
-  const { activeOrg } = useAuth();
+  const { activeOrg, refresh } = useAuth();
   const orgId = activeOrg?.id ?? null;
+  const topologyMode = activeOrg?.topology_mode ?? "mesh";
 
   const [nodes, setNodes] = useState<VPNNode[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyHubId, setBusyHubId] = useState<string | null>(null);
+  const [topologyBusy, setTopologyBusy] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [nodeToDelete, setNodeToDelete] = useState<VPNNode | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -228,6 +232,93 @@ export function MachinesPage() {
     }
   }
 
+  async function handleTopologyChange(nextMode: "mesh" | "hub-spoke") {
+    if (!orgId || topologyBusy || nextMode === topologyMode) {
+      return;
+    }
+    setTopologyBusy(true);
+    setActionError("");
+    try {
+      await api.updateOrg(orgId, { topology_mode: nextMode });
+      await refresh();
+      await loadNodes();
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to update topology mode.",
+      );
+    } finally {
+      setTopologyBusy(false);
+    }
+  }
+
+  async function toggleHub(node: VPNNode) {
+    if (!orgId) {
+      return;
+    }
+    const nextIsHub = !node.is_hub;
+    setBusyHubId(node.id);
+    setActionError("");
+    try {
+      const updated = await api.updateNode(orgId, node.id, {
+        is_hub: nextIsHub,
+      });
+      setNodes((previous) =>
+        previous.map((item) => {
+          if (item.id === node.id) {
+            return {
+              ...item,
+              ...updated,
+              is_hub: nextIsHub,
+              hub_node_id: nextIsHub ? "" : (updated.hub_node_id ?? ""),
+            };
+          }
+          if (!nextIsHub && item.hub_node_id === node.id) {
+            return { ...item, hub_node_id: "" };
+          }
+          return item;
+        }),
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to update machine role.",
+      );
+    } finally {
+      setBusyHubId(null);
+    }
+  }
+
+  async function updateHubPin(node: VPNNode, hubNodeId: string) {
+    if (!orgId) {
+      return;
+    }
+    setBusyHubId(node.id);
+    setActionError("");
+    try {
+      const updated = await api.updateNode(orgId, node.id, {
+        hub_node_id: hubNodeId,
+      });
+      setNodes((previous) =>
+        previous.map((item) =>
+          item.id === node.id
+            ? { ...item, ...updated, hub_node_id: hubNodeId }
+            : item,
+        ),
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to update spoke Hub pin.",
+      );
+    } finally {
+      setBusyHubId(null);
+    }
+  }
+
   async function handleDelete() {
     if (!orgId || !nodeToDelete) {
       return;
@@ -247,6 +338,11 @@ export function MachinesPage() {
       setDeleting(false);
     }
   }
+
+  const authorizedHubs = nodes.filter(
+    (node) => node.authorized && Boolean(node.is_hub),
+  );
+  const hasAuthorizedHub = authorizedHubs.length > 0;
 
   return (
     <Box>
@@ -270,6 +366,96 @@ export function MachinesPage() {
           </Button>
         }
       />
+
+      {orgId ? (
+        <Box
+          borderWidth="1px"
+          borderColor="border.subtle"
+          borderRadius="md"
+          bg="gray.50"
+          px="4"
+          py="3"
+          mb="4"
+        >
+          <Flex
+            align="center"
+            justify="space-between"
+            gap="4"
+            wrap="wrap"
+          >
+            <Box>
+              <Text fontSize="sm" fontWeight="medium">
+                Topology
+              </Text>
+              <Text fontSize="xs" color="fg.muted" mt="0.5">
+                {topologyMode === "hub-spoke"
+                  ? "Hub-Spoke — spokes connect through selected Hub nodes."
+                  : "Full Mesh — every machine connects directly to every other machine."}
+              </Text>
+            </Box>
+            <Flex align="center" gap="3" wrap="wrap">
+              <Text fontSize="xs" color="fg.muted">
+                Current:{" "}
+                <Text as="span" fontWeight="semibold" color="fg">
+                  {topologyMode === "hub-spoke" ? "Hub-Spoke" : "Full Mesh"}
+                </Text>
+              </Text>
+              <Flex
+                borderWidth="1px"
+                borderColor="border.subtle"
+                borderRadius="md"
+                overflow="hidden"
+                bg="white"
+              >
+                <Button
+                  size="xs"
+                  borderRadius="0"
+                  variant={topologyMode === "mesh" ? "solid" : "ghost"}
+                  colorPalette={topologyMode === "mesh" ? "blue" : "gray"}
+                  disabled={topologyBusy}
+                  onClick={() => void handleTopologyChange("mesh")}
+                >
+                  Full Mesh
+                </Button>
+                <Button
+                  size="xs"
+                  borderRadius="0"
+                  variant={topologyMode === "hub-spoke" ? "solid" : "ghost"}
+                  colorPalette={
+                    topologyMode === "hub-spoke" ? "blue" : "gray"
+                  }
+                  disabled={topologyBusy}
+                  onClick={() => void handleTopologyChange("hub-spoke")}
+                >
+                  Hub-Spoke
+                </Button>
+              </Flex>
+            </Flex>
+          </Flex>
+        </Box>
+      ) : null}
+
+      {topologyMode === "hub-spoke" && orgId && !loading && !hasAuthorizedHub ? (
+        <Box
+          role="alert"
+          borderWidth="1px"
+          borderColor="orange.200"
+          bg="orange.50"
+          color="orange.800"
+          px="3"
+          py="2"
+          borderRadius="md"
+          fontSize="sm"
+          mb="4"
+        >
+          <Text fontWeight="medium">No authorized Hub node</Text>
+          <Text fontSize="xs" mt="0.5">
+            Hub-Spoke mode needs at least one authorized Hub. Promote a
+            machine to Hub in the Role column below; until then, spokes receive
+            no peers.
+          </Text>
+        </Box>
+      ) : null}
 
       {actionError ? (
         <Box mb="4">
@@ -322,6 +508,7 @@ export function MachinesPage() {
               <Table.Row>
                 <Table.ColumnHeader>Status</Table.ColumnHeader>
                 <Table.ColumnHeader>Name / Hostname</Table.ColumnHeader>
+                <Table.ColumnHeader>Role</Table.ColumnHeader>
                 <Table.ColumnHeader>Mesh IP</Table.ColumnHeader>
                 <Table.ColumnHeader>Endpoint</Table.ColumnHeader>
                 <Table.ColumnHeader>Last Seen</Table.ColumnHeader>
@@ -353,6 +540,54 @@ export function MachinesPage() {
                       <Text fontSize="xs" color="fg.muted" fontFamily="mono">
                         {node.hostname || "—"}
                       </Text>
+                    </Table.Cell>
+                    <Table.Cell>
+                      <VStack align="flex-start" gap="1.5">
+                        <Badge
+                          size="sm"
+                          variant="subtle"
+                          colorPalette={
+                            node.is_hub
+                              ? "purple"
+                              : topologyMode === "hub-spoke"
+                                ? "blue"
+                                : "gray"
+                          }
+                        >
+                          {node.is_hub
+                            ? "Hub"
+                            : topologyMode === "hub-spoke"
+                              ? "Spoke"
+                              : "Peer"}
+                        </Badge>
+                        {topologyMode === "hub-spoke" && !node.is_hub ? (
+                          <NativeSelect.Root
+                            size="xs"
+                            width="170px"
+                            disabled={busyHubId === node.id}
+                          >
+                            <NativeSelect.Field
+                              aria-label={`Hub for ${
+                                node.name || node.hostname || "machine"
+                              }`}
+                              value={node.hub_node_id ?? ""}
+                              onChange={(event) =>
+                                void updateHubPin(node, event.target.value)
+                              }
+                            >
+                              <option value="">Auto (All Hubs)</option>
+                              {authorizedHubs
+                                .filter((hub) => hub.id !== node.id)
+                                .map((hub) => (
+                                  <option key={hub.id} value={hub.id}>
+                                    {hub.name || hub.hostname || hub.id}
+                                  </option>
+                                ))}
+                            </NativeSelect.Field>
+                            <NativeSelect.Indicator />
+                          </NativeSelect.Root>
+                        ) : null}
+                      </VStack>
                     </Table.Cell>
                     <Table.Cell>
                       <Text fontSize="sm" fontFamily="mono">
@@ -387,6 +622,15 @@ export function MachinesPage() {
                           onClick={() => void toggleAuthorized(node)}
                         >
                           {node.authorized ? "Revoke" : "Authorize"}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          colorPalette={node.is_hub ? "orange" : "purple"}
+                          loading={busyHubId === node.id}
+                          onClick={() => void toggleHub(node)}
+                        >
+                          {node.is_hub ? "Demote Hub" : "Make Hub"}
                         </Button>
                         <Button
                           size="xs"

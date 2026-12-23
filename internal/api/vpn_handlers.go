@@ -70,12 +70,14 @@ type vpnRegisterRequest struct {
 }
 
 type vpnRegisterResponse struct {
-	NodeID    string       `json:"node_id"`
-	NodeToken string       `json:"node_token"`
-	MeshIP    string       `json:"mesh_ip"`
-	OrgCIDR   string       `json:"org_cidr"`
-	DNSDomain string       `json:"dns_domain"`
-	Peers     []peerConfig `json:"peers"`
+	NodeID       string       `json:"node_id"`
+	NodeToken    string       `json:"node_token"`
+	MeshIP       string       `json:"mesh_ip"`
+	OrgCIDR      string       `json:"org_cidr"`
+	DNSDomain    string       `json:"dns_domain"`
+	TopologyMode string       `json:"topology_mode"`
+	IsHub        bool         `json:"is_hub"`
+	Peers        []peerConfig `json:"peers"`
 }
 
 func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
@@ -167,12 +169,14 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, key.CreatedBy, "", "vpn_node_registered", "org="+node.OrgID+" node="+node.ID)
 	writeJSON(w, http.StatusCreated, vpnRegisterResponse{
-		NodeID:    node.ID,
-		NodeToken: nodeToken,
-		MeshIP:    node.MeshIP,
-		OrgCIDR:   org.CIDR,
-		DNSDomain: org.DNSDomain,
-		Peers:     buildPeers(peers),
+		NodeID:       node.ID,
+		NodeToken:    nodeToken,
+		MeshIP:       node.MeshIP,
+		OrgCIDR:      org.CIDR,
+		DNSDomain:    org.DNSDomain,
+		TopologyMode: org.TopologyMode,
+		IsHub:        node.IsHub,
+		Peers:        buildPeers(peers),
 	})
 }
 
@@ -184,11 +188,13 @@ type vpnSyncRequest struct {
 }
 
 type vpnSyncResponse struct {
-	NodeID     string       `json:"node_id"`
-	MeshIP     string       `json:"mesh_ip"`
-	OrgCIDR    string       `json:"org_cidr"`
-	Authorized bool         `json:"authorized"`
-	Peers      []peerConfig `json:"peers"`
+	NodeID       string       `json:"node_id"`
+	MeshIP       string       `json:"mesh_ip"`
+	OrgCIDR      string       `json:"org_cidr"`
+	Authorized   bool         `json:"authorized"`
+	TopologyMode string       `json:"topology_mode"`
+	IsHub        bool         `json:"is_hub"`
+	Peers        []peerConfig `json:"peers"`
 }
 
 func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
@@ -246,10 +252,12 @@ func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
 		peers = []peerConfig{}
 	}
 	writeJSON(w, http.StatusOK, vpnSyncResponse{
-		NodeID:     node.ID,
-		MeshIP:     node.MeshIP,
-		OrgCIDR:    org.CIDR,
-		Authorized: node.Authorized,
-		Peers:      peers,
+		NodeID:       node.ID,
+		MeshIP:       node.MeshIP,
+		OrgCIDR:      org.CIDR,
+		Authorized:   node.Authorized,
+		TopologyMode: org.TopologyMode,
+		IsHub:        node.IsHub,
+		Peers:        peers,
 	})
 }

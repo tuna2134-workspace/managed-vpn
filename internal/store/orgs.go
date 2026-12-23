@@ -22,11 +22,11 @@ type txQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-const orgColumns = `id, name, slug, cidr, dns_domain, created_at`
+const orgColumns = `id, name, slug, cidr, dns_domain, topology_mode, created_at`
 
 func scanOrg(sc rowScanner) (*Organization, error) {
 	var o Organization
-	if err := sc.Scan(&o.ID, &o.Name, &o.Slug, &o.CIDR, &o.DNSDomain, &o.CreatedAt); err != nil {
+	if err := sc.Scan(&o.ID, &o.Name, &o.Slug, &o.CIDR, &o.DNSDomain, &o.TopologyMode, &o.CreatedAt); err != nil {
 		return nil, err
 	}
 	return &o, nil
@@ -94,17 +94,18 @@ func insertOrg(ctx context.Context, q txQuerier, name, slug, cidr, dnsDomain str
 	}
 
 	org := &Organization{
-		ID:        uuid.NewString(),
-		Name:      name,
-		Slug:      slug,
-		CIDR:      cidr,
-		DNSDomain: dnsDomain,
-		CreatedAt: now,
+		ID:           uuid.NewString(),
+		Name:         name,
+		Slug:         slug,
+		CIDR:         cidr,
+		DNSDomain:    dnsDomain,
+		TopologyMode: "mesh",
+		CreatedAt:    now,
 	}
 	_, err := q.ExecContext(ctx, `
-		INSERT INTO organizations (id, name, slug, cidr, dns_domain, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		org.ID, org.Name, org.Slug, org.CIDR, org.DNSDomain, org.CreatedAt)
+		INSERT INTO organizations (id, name, slug, cidr, dns_domain, topology_mode, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		org.ID, org.Name, org.Slug, org.CIDR, org.DNSDomain, org.TopologyMode, org.CreatedAt)
 	if err != nil {
 		return nil, fmt.Errorf("store: create organization: %w", err)
 	}
@@ -194,11 +195,36 @@ func queryOrgs(ctx context.Context, q interface {
 // ListUserOrgs returns organizations the user is a member of.
 func (s *Store) ListUserOrgs(ctx context.Context, userID string) ([]Organization, error) {
 	return queryOrgs(ctx, s.db, `
-		SELECT o.id, o.name, o.slug, o.cidr, o.dns_domain, o.created_at
+		SELECT o.id, o.name, o.slug, o.cidr, o.dns_domain, o.topology_mode, o.created_at
 		FROM organizations o
 		JOIN org_members m ON m.org_id = o.id
 		WHERE m.user_id = ?
 		ORDER BY o.created_at, o.id`, userID)
+}
+
+// UpdateOrg updates an organization's name and topology mode.
+func (s *Store) UpdateOrg(ctx context.Context, orgID, name, topologyMode string) (*Organization, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("store: organization name is required")
+	}
+	if topologyMode != "mesh" && topologyMode != "hub-spoke" {
+		return nil, fmt.Errorf("store: invalid topology mode %q", topologyMode)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE organizations SET name = ?, topology_mode = ? WHERE id = ?`,
+		name, topologyMode, orgID)
+	if err != nil {
+		return nil, fmt.Errorf("store: update organization: %w", err)
+	}
+	if err := requireAffected(res, "organization"); err != nil {
+		return nil, err
+	}
+	org, err := s.GetOrgByID(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	return org, nil
 }
 
 // ListAllOrgs returns every organization.

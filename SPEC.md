@@ -115,3 +115,37 @@ All JSON responses have `Content-Type: application/json` and `Cache-Control: no-
 - Prominent **Logout** button in the top bar / sidebar accessible from every authenticated page.
 - Organization switcher in the top bar; switching org updates the active org context across `/machines`, `/keys`, `/members`.
 - All API fetches use `credentials: 'include'` and `X-Requested-With: managed-vpn` header; NEVER store tokens in `localStorage` or `sessionStorage`.
+
+
+## 6. Hub-Spoke Topology Extension (Schema v2)
+To avoid O(N^2) WireGuard peer sessions in large organizations, any node can be designated as a **Hub** and an organization can switch between `mesh` and `hub-spoke` topology.
+
+### Database Schema v2 Migration
+- `organizations`: add `topology_mode TEXT NOT NULL DEFAULT 'mesh'` (`"mesh"` or `"hub-spoke"`).
+- `nodes`: add `is_hub INTEGER NOT NULL DEFAULT 0` and `hub_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL`.
+
+### Peer Computation Rules (`hub-spoke` mode)
+When `org.TopologyMode == "hub-spoke"`:
+- Only authorized nodes (`authorized = 1`) in the same org participate.
+- **If requesting node `self.IsHub == true` (Hub)**:
+  - Connects to all other authorized **Hub** nodes in the org (hub-to-hub backbone), PLUS all authorized **Spoke** nodes in the org whose `hub_node_id` is `""` (unpinned) or equals `self.ID`.
+  - For another Hub peer `H`: `peer.AllowedIPs` includes `H.AllowedIPs` + `MeshIP/32` and `AllowedIPs` of spokes pinned to `H` (`spoke.HubNodeID == H.ID`), deduplicated.
+  - For a Spoke peer `S`: `peer.AllowedIPs` = `S.AllowedIPs` (its `MeshIP/32` is already added by client).
+- **If requesting node `self.IsHub == false` (Spoke)**:
+  - If `self.HubNodeID != ""`: connects ONLY to that hub (if authorized, `is_hub = 1`, same org). That hub peer's `AllowedIPs` includes `org.CIDR` + all extra `AllowedIPs` of authorized nodes in the org (excluding `self`).
+  - If `self.HubNodeID == ""`: connects to all authorized Hubs in the org.
+    - To prevent duplicate overlapping CIDRs across multiple WireGuard peers on the same interface:
+      - The primary hub (first hub ordered by `created_at, id`) receives `org.CIDR` plus any extra `AllowedIPs` not already assigned to another hub.
+      - Secondary hubs receive their own `H.MeshIP/32`, `H.AllowedIPs`, and the `MeshIP/32` + `AllowedIPs` of spokes pinned to them.
+      - No exact CIDR string is ever duplicated across two peers in the same response.
+- If `org.TopologyMode == "hub-spoke"` and there are 0 authorized hubs in the org, spokes receive an empty peer list `[]`.
+- When a node is demoted (`is_hub` set to `false`), clear `hub_node_id = NULL` on all nodes in that org referencing it.
+
+### API Extensions
+- `PATCH /api/v1/orgs/{orgId}` (org admin/owner or system admin): body `{ "name"?, "topology_mode"? }` (`"mesh"` | `"hub-spoke"`).
+- `PATCH /api/v1/orgs/{orgId}/nodes/{nodeId}`: additionally accepts `is_hub` (`*bool`) and `hub_node_id` (`*string`, empty string clears pin; non-empty must reference an existing authorized/same-org node with `is_hub == true` and not self; a hub node cannot have a `hub_node_id`).
+- `POST /api/v1/vpn/register` & `POST /api/v1/vpn/sync` responses include `"topology_mode": string` and `"is_hub": bool`.
+
+### VPN Client Hub Forwarding
+- `LinkManager` adds `EnableIPForwarding() error` (Linux implementation writes `"1"` to `/proc/sys/net/ipv4/ip_forward`).
+- When `SyncResponse.IsHub` (or `RegisterResponse.IsHub`) is `true`, `Daemon` calls `EnableIPForwarding()` (logging a warning if non-fatal/read-only `/proc`).

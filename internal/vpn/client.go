@@ -23,11 +23,13 @@ const (
 
 // State holds the persisted registration state of this VPN node.
 type State struct {
-	NodeID    string `json:"node_id"`
-	NodeToken string `json:"node_token"`
-	MeshIP    string `json:"mesh_ip"`
-	OrgCIDR   string `json:"org_cidr"`
-	DNSDomain string `json:"dns_domain,omitempty"`
+	NodeID       string `json:"node_id"`
+	NodeToken    string `json:"node_token,omitempty"`
+	MeshIP       string `json:"mesh_ip"`
+	OrgCIDR      string `json:"org_cidr"`
+	DNSDomain    string `json:"dns_domain,omitempty"`
+	TopologyMode string `json:"topology_mode,omitempty"`
+	IsHub        bool   `json:"is_hub"`
 }
 
 // KeyPath returns the path to the WireGuard private key in stateDir.

@@ -1038,6 +1038,318 @@ func TestAuditLogs(t *testing.T) {
 	}
 }
 
+func TestSchemaV2HubSpokeColumns(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	hasColumn := func(table, column string) bool {
+		t.Helper()
+		rows, err := s.DB().QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+		if err != nil {
+			t.Fatalf("PRAGMA table_info(%s): %v", table, err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt any
+			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+				t.Fatalf("scan table_info: %v", err)
+			}
+			if name == column {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasColumn("organizations", "topology_mode") {
+		t.Error("organizations missing topology_mode column")
+	}
+	if !hasColumn("nodes", "is_hub") {
+		t.Error("nodes missing is_hub column")
+	}
+	if !hasColumn("nodes", "hub_node_id") {
+		t.Error("nodes missing hub_node_id column")
+	}
+
+	var orgMode string
+	if err := s.DB().QueryRowContext(ctx, `SELECT dflt_value FROM pragma_table_info('organizations') WHERE name = 'topology_mode'`).Scan(&orgMode); err != nil {
+		t.Fatalf("query topology_mode default: %v", err)
+	}
+	if !strings.Contains(orgMode, "mesh") {
+		t.Errorf("topology_mode default = %q, want mesh", orgMode)
+	}
+
+	org := mustOrg(t, s, "Schema Org", "schema-org", "")
+	if org.TopologyMode != "mesh" {
+		t.Errorf("new org topology mode = %q, want mesh", org.TopologyMode)
+	}
+	n := mustNode(t, s, org.ID, "schema-node")
+	if n.IsHub || n.HubNodeID != "" {
+		t.Errorf("new node hub fields = is_hub %v hub_node_id %q, want false/empty", n.IsHub, n.HubNodeID)
+	}
+	loaded, err := s.GetNodeByID(ctx, n.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID: %v", err)
+	}
+	if loaded.IsHub || loaded.HubNodeID != "" {
+		t.Errorf("loaded node hub fields = is_hub %v hub_node_id %q, want false/empty", loaded.IsHub, loaded.HubNodeID)
+	}
+}
+
+func TestUpdateOrgTopologyMode(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	org := mustOrg(t, s, "Topology Org", "topology-org", "")
+	user := mustUser(t, s, "topologyuser")
+	if _, err := s.AddMember(ctx, org.ID, user.ID, "owner"); err != nil {
+		t.Fatalf("AddMember: %v", err)
+	}
+
+	updated, err := s.UpdateOrg(ctx, org.ID, "Renamed Org", "hub-spoke")
+	if err != nil {
+		t.Fatalf("UpdateOrg hub-spoke: %v", err)
+	}
+	if updated.Name != "Renamed Org" || updated.TopologyMode != "hub-spoke" {
+		t.Fatalf("updated org = %+v, want renamed hub-spoke", updated)
+	}
+	got, err := s.GetOrgByID(ctx, org.ID)
+	if err != nil || got.TopologyMode != "hub-spoke" || got.Name != "Renamed Org" {
+		t.Fatalf("GetOrgByID after update = %+v, %v", got, err)
+	}
+	orgs, err := s.ListUserOrgs(ctx, user.ID)
+	if err != nil || len(orgs) != 1 || orgs[0].TopologyMode != "hub-spoke" {
+		t.Fatalf("ListUserOrgs = %+v, %v", orgs, err)
+	}
+
+	updated, err = s.UpdateOrg(ctx, org.ID, "Renamed Org", "mesh")
+	if err != nil || updated.TopologyMode != "mesh" {
+		t.Fatalf("UpdateOrg mesh = %+v, %v", updated, err)
+	}
+	if _, err := s.UpdateOrg(ctx, org.ID, "Bad", "star"); err == nil {
+		t.Error("expected invalid topology mode error")
+	}
+	if _, err := s.UpdateOrg(ctx, org.ID, "", "mesh"); err == nil {
+		t.Error("expected empty name error")
+	}
+	if _, err := s.UpdateOrg(ctx, "missing", "Name", "mesh"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("UpdateOrg missing err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestHubSpokePeerComputation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	org := mustOrg(t, s, "Hub Spoke Org", "hub-spoke", "")
+	if _, err := s.UpdateOrg(ctx, org.ID, org.Name, "hub-spoke"); err != nil {
+		t.Fatalf("UpdateOrg hub-spoke: %v", err)
+	}
+
+	hub1 := mustNode(t, s, org.ID, "hub1")
+	hub2 := mustNode(t, s, org.ID, "hub2")
+	pinned1 := mustNode(t, s, org.ID, "pinned1")
+	pinned2 := mustNode(t, s, org.ID, "pinned2")
+	unpinned := mustNode(t, s, org.ID, "unpinned")
+
+	setNode := func(n *Node, isHub bool, hubNodeID string, allowed []string) *Node {
+		t.Helper()
+		n.IsHub = isHub
+		n.HubNodeID = hubNodeID
+		n.AllowedIPs = allowed
+		if err := s.UpdateNode(ctx, n); err != nil {
+			t.Fatalf("UpdateNode(%s): %v", n.Name, err)
+		}
+		got, err := s.GetNodeByID(ctx, n.ID)
+		if err != nil {
+			t.Fatalf("GetNodeByID(%s): %v", n.Name, err)
+		}
+		return got
+	}
+	// Deterministic ordering for primary hub selection.
+	setCreatedAt := func(id string, ts int64) {
+		t.Helper()
+		if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = ? WHERE id = ?`, ts, id); err != nil {
+			t.Fatalf("set created_at: %v", err)
+		}
+	}
+	setCreatedAt(hub1.ID, 100)
+	setCreatedAt(hub2.ID, 200)
+	setCreatedAt(pinned1.ID, 300)
+	setCreatedAt(pinned2.ID, 400)
+	setCreatedAt(unpinned.ID, 500)
+
+	hub1 = setNode(hub1, true, "", []string{"10.1.0.0/24", "10.99.0.0/24"})
+	hub2 = setNode(hub2, true, "", []string{"10.2.0.0/24", "10.99.0.0/24"})
+	pinned1 = setNode(pinned1, false, hub2.ID, []string{"10.10.0.0/24"})
+	pinned2 = setNode(pinned2, false, hub1.ID, []string{"10.20.0.0/24"})
+	unpinned = setNode(unpinned, false, "", []string{"10.30.0.0/24"})
+
+	peerByID := func(peers []Node) map[string]Node {
+		t.Helper()
+		out := make(map[string]Node, len(peers))
+		for _, p := range peers {
+			out[p.ID] = p
+		}
+		return out
+	}
+	contains := func(values []string, want string) bool {
+		for _, v := range values {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+	countValue := func(values []string, want string) int {
+		n := 0
+		for _, v := range values {
+			if v == want {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Hub sees other hubs plus spokes pinned to itself or unpinned.
+	h1Peers, err := s.ListActivePeersForNode(ctx, hub1.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode(hub1): %v", err)
+	}
+	if len(h1Peers) != 3 {
+		t.Fatalf("hub1 peers = %d (%+v), want hub2, pinned2, unpinned", len(h1Peers), h1Peers)
+	}
+	h1Map := peerByID(h1Peers)
+	if _, ok := h1Map[hub2.ID]; !ok {
+		t.Error("hub1 missing hub2 peer")
+	}
+	if _, ok := h1Map[pinned2.ID]; !ok {
+		t.Error("hub1 missing spoke pinned to hub1")
+	}
+	if _, ok := h1Map[unpinned.ID]; !ok {
+		t.Error("hub1 missing unpinned spoke")
+	}
+	if _, ok := h1Map[pinned1.ID]; ok {
+		t.Error("hub1 must not directly peer with spoke pinned to hub2")
+	}
+	h2Peer := h1Map[hub2.ID]
+	for _, want := range []string{"10.2.0.0/24", "10.99.0.0/24", pinned1.MeshIP + "/32", "10.10.0.0/24"} {
+		if !contains(h2Peer.AllowedIPs, want) {
+			t.Errorf("hub1->hub2 AllowedIPs missing %q: %v", want, h2Peer.AllowedIPs)
+		}
+	}
+	if got := h1Map[pinned2.ID].AllowedIPs; len(got) != 1 || got[0] != "10.20.0.0/24" {
+		t.Errorf("hub1->pinned2 AllowedIPs = %v, want [10.20.0.0/24]", got)
+	}
+	if got := h1Map[unpinned.ID].AllowedIPs; len(got) != 1 || got[0] != "10.30.0.0/24" {
+		t.Errorf("hub1->unpinned AllowedIPs = %v, want [10.30.0.0/24]", got)
+	}
+
+	// Pinned spoke sees only its hub, with org CIDR plus all other authorized
+	// nodes' extra AllowedIPs (deduplicated, excluding self).
+	pinned1Peers, err := s.ListActivePeersForNode(ctx, pinned1.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode(pinned1): %v", err)
+	}
+	if len(pinned1Peers) != 1 || pinned1Peers[0].ID != hub2.ID {
+		t.Fatalf("pinned1 peers = %+v, want only hub2", pinned1Peers)
+	}
+	p1Allowed := pinned1Peers[0].AllowedIPs
+	if !contains(p1Allowed, org.CIDR) {
+		t.Errorf("pinned spoke hub AllowedIPs missing org CIDR %q: %v", org.CIDR, p1Allowed)
+	}
+	for _, want := range []string{"10.1.0.0/24", "10.2.0.0/24", "10.99.0.0/24", "10.20.0.0/24", "10.30.0.0/24"} {
+		if !contains(p1Allowed, want) {
+			t.Errorf("pinned spoke hub AllowedIPs missing %q: %v", want, p1Allowed)
+		}
+	}
+	if contains(p1Allowed, "10.10.0.0/24") {
+		t.Errorf("pinned spoke hub AllowedIPs must exclude self extra CIDR: %v", p1Allowed)
+	}
+	if countValue(p1Allowed, "10.99.0.0/24") != 1 {
+		t.Errorf("pinned spoke AllowedIPs contains duplicate 10.99.0.0/24: %v", p1Allowed)
+	}
+	if countValue(p1Allowed, org.CIDR) != 1 {
+		t.Errorf("pinned spoke AllowedIPs contains duplicate org CIDR: %v", p1Allowed)
+	}
+
+	// Unpinned spoke sees all hubs with no exact CIDR duplicated across peers.
+	unpinnedPeers, err := s.ListActivePeersForNode(ctx, unpinned.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode(unpinned): %v", err)
+	}
+	if len(unpinnedPeers) != 2 {
+		t.Fatalf("unpinned peers = %+v, want two hubs", unpinnedPeers)
+	}
+	if unpinnedPeers[0].ID != hub1.ID || unpinnedPeers[1].ID != hub2.ID {
+		t.Fatalf("unpinned peer order = [%s,%s], want primary hub1 then hub2", unpinnedPeers[0].ID, unpinnedPeers[1].ID)
+	}
+	primaryAllowed := unpinnedPeers[0].AllowedIPs
+	secondaryAllowed := unpinnedPeers[1].AllowedIPs
+	if !contains(primaryAllowed, org.CIDR) {
+		t.Errorf("primary hub AllowedIPs missing org CIDR: %v", primaryAllowed)
+	}
+	if contains(secondaryAllowed, org.CIDR) {
+		t.Errorf("secondary hub must not receive org CIDR: %v", secondaryAllowed)
+	}
+	if !contains(primaryAllowed, "10.1.0.0/24") || !contains(primaryAllowed, "10.20.0.0/24") {
+		t.Errorf("primary hub AllowedIPs missing unassigned extras: %v", primaryAllowed)
+	}
+	for _, want := range []string{"10.2.0.0/24", "10.99.0.0/24", pinned1.MeshIP + "/32", "10.10.0.0/24"} {
+		if !contains(secondaryAllowed, want) {
+			t.Errorf("secondary hub AllowedIPs missing %q: %v", want, secondaryAllowed)
+		}
+	}
+	if contains(secondaryAllowed, "10.1.0.0/24") || contains(secondaryAllowed, "10.20.0.0/24") {
+		t.Errorf("secondary hub received primary-assigned extras: %v", secondaryAllowed)
+	}
+	acrossPeers := map[string]int{}
+	for _, peer := range unpinnedPeers {
+		for _, cidr := range peer.AllowedIPs {
+			acrossPeers[cidr]++
+		}
+	}
+	for cidr, count := range acrossPeers {
+		if count != 1 {
+			t.Errorf("CIDR %q appears %d times across unpinned spoke peers", cidr, count)
+		}
+	}
+
+	// Demoting a hub clears hub_node_id on spokes pinned to it in the org.
+	hub2.IsHub = false
+	if err := s.UpdateNode(ctx, hub2); err != nil {
+		t.Fatalf("UpdateNode demote hub2: %v", err)
+	}
+	reloadedPinned1, err := s.GetNodeByID(ctx, pinned1.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(pinned1): %v", err)
+	}
+	if reloadedPinned1.HubNodeID != "" {
+		t.Errorf("pinned1 hub_node_id after demotion = %q, want empty", reloadedPinned1.HubNodeID)
+	}
+	reloadedPinned2, err := s.GetNodeByID(ctx, pinned2.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(pinned2): %v", err)
+	}
+	if reloadedPinned2.HubNodeID != hub1.ID {
+		t.Errorf("pinned2 hub_node_id = %q, want %q", reloadedPinned2.HubNodeID, hub1.ID)
+	}
+
+	// Zero authorized hubs yields an empty peer list for spokes.
+	hub1.IsHub = false
+	if err := s.UpdateNode(ctx, hub1); err != nil {
+		t.Fatalf("UpdateNode demote hub1: %v", err)
+	}
+	zeroPeers, err := s.ListActivePeersForNode(ctx, unpinned.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode with zero hubs: %v", err)
+	}
+	if zeroPeers == nil || len(zeroPeers) != 0 {
+		t.Errorf("zero-hub peers = %#v, want empty non-nil slice", zeroPeers)
+	}
+}
+
 func TestSecretsOmittedFromJSON(t *testing.T) {
 	cases := []struct {
 		name      string

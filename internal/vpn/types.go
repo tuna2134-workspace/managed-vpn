@@ -15,12 +15,14 @@ type RegisterRequest struct {
 
 // RegisterResponse is the response body from POST /api/v1/vpn/register.
 type RegisterResponse struct {
-	NodeID    string       `json:"node_id"`
-	NodeToken string       `json:"node_token"`
-	MeshIP    string       `json:"mesh_ip"`
-	OrgCIDR   string       `json:"org_cidr"`
-	DNSDomain string       `json:"dns_domain"`
-	Peers     []PeerConfig `json:"peers"`
+	NodeID       string       `json:"node_id"`
+	NodeToken    string       `json:"node_token"`
+	MeshIP       string       `json:"mesh_ip"`
+	OrgCIDR      string       `json:"org_cidr"`
+	DNSDomain    string       `json:"dns_domain"`
+	TopologyMode string       `json:"topology_mode"`
+	IsHub        bool         `json:"is_hub"`
+	Peers        []PeerConfig `json:"peers"`
 }
 
 // SyncRequest is the request body for POST /api/v1/vpn/sync.
@@ -33,11 +35,13 @@ type SyncRequest struct {
 
 // SyncResponse is the response body from POST /api/v1/vpn/sync.
 type SyncResponse struct {
-	NodeID     string       `json:"node_id"`
-	MeshIP     string       `json:"mesh_ip"`
-	OrgCIDR    string       `json:"org_cidr"`
-	Authorized bool         `json:"authorized"`
-	Peers      []PeerConfig `json:"peers"`
+	NodeID       string       `json:"node_id"`
+	MeshIP       string       `json:"mesh_ip"`
+	OrgCIDR      string       `json:"org_cidr"`
+	Authorized   bool         `json:"authorized"`
+	TopologyMode string       `json:"topology_mode"`
+	IsHub        bool         `json:"is_hub"`
+	Peers        []PeerConfig `json:"peers"`
 }
 
 // PeerConfig describes a single WireGuard peer as returned by the control plane.
@@ -60,6 +64,7 @@ type LinkManager interface {
 	SetUp(name string) error
 	ReconcileRoutes(name string, cidrs []string) error
 	DeleteLink(name string) error
+	EnableIPForwarding() error
 }
 
 // WGManager abstracts the WireGuard device configuration and statistics calls.

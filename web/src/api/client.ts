@@ -27,6 +27,7 @@ export interface Organization {
   cidr: string;
   dns_domain: string;
   role?: string;
+  topology_mode?: "mesh" | "hub-spoke";
   created_at?: number;
 }
 
@@ -99,6 +100,8 @@ export interface VPNNode {
   allowed_ips?: string[] | string;
   tags?: string[] | string;
   authorized: boolean;
+  is_hub?: boolean;
+  hub_node_id?: string;
   ephemeral?: boolean;
   last_seen_at: number;
   rx_bytes?: number;
@@ -258,6 +261,14 @@ export const api = {
   },
   createOrg: (payload: { name: string; slug: string; cidr?: string }) =>
     request<Organization>("/orgs", { method: "POST", body: payload }),
+  updateOrg: (
+    orgId: string,
+    payload: { name?: string; topology_mode?: "mesh" | "hub-spoke" },
+  ) =>
+    request<Organization>(`/orgs/${enc(orgId)}`, {
+      method: "PATCH",
+      body: payload,
+    }),
 
   // Members
   listMembers: async (orgId: string): Promise<OrgMember[]> => {
@@ -310,6 +321,8 @@ export const api = {
       authorized: boolean;
       tags: string[];
       allowed_ips: string[];
+      is_hub: boolean;
+      hub_node_id: string;
     }>,
   ) =>
     request<VPNNode>(`/orgs/${enc(orgId)}/nodes/${enc(nodeId)}`, {

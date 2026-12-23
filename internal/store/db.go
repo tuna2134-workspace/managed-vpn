@@ -234,7 +234,13 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
 `
 
-var migrations = []string{schemaV1}
+const schemaV2 = `
+ALTER TABLE organizations ADD COLUMN topology_mode TEXT NOT NULL DEFAULT 'mesh';
+ALTER TABLE nodes ADD COLUMN is_hub INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN hub_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL;
+`
+
+var migrations = []string{schemaV1, schemaV2}
 
 func (s *Store) migrate(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)

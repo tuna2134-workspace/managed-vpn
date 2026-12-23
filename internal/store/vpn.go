@@ -130,17 +130,19 @@ func (s *Store) RevokePreAuthKey(ctx context.Context, keyID string) error {
 }
 
 const nodeColumns = `id, org_id, COALESCE(user_id, ''), name, hostname, public_key,
-	token_hash, mesh_ip, endpoint, listen_port, allowed_ips, tags, authorized,
-	ephemeral, last_seen_at, rx_bytes, tx_bytes, created_at`
+	token_hash, mesh_ip, endpoint, listen_port, allowed_ips, tags, is_hub,
+	COALESCE(hub_node_id, ''), authorized, ephemeral, last_seen_at, rx_bytes,
+	tx_bytes, created_at`
 
 func scanNode(sc rowScanner) (*Node, error) {
 	var n Node
-	var authorized, ephemeral int
+	var isHub, authorized, ephemeral int
 	var allowedRaw, tagsRaw string
 	if err := sc.Scan(
 		&n.ID, &n.OrgID, &n.UserID, &n.Name, &n.Hostname, &n.PublicKey,
 		&n.TokenHash, &n.MeshIP, &n.Endpoint, &n.ListenPort, &allowedRaw, &tagsRaw,
-		&authorized, &ephemeral, &n.LastSeenAt, &n.RxBytes, &n.TxBytes, &n.CreatedAt,
+		&isHub, &n.HubNodeID, &authorized, &ephemeral, &n.LastSeenAt, &n.RxBytes,
+		&n.TxBytes, &n.CreatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -154,6 +156,7 @@ func scanNode(sc rowScanner) (*Node, error) {
 	}
 	n.AllowedIPs = allowed
 	n.Tags = tags
+	n.IsHub = isHub != 0
 	n.Authorized = authorized != 0
 	n.Ephemeral = ephemeral != 0
 	return &n, nil
@@ -247,12 +250,13 @@ func (s *Store) RegisterNodeWithPreAuthKey(ctx context.Context, keyID string, no
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO nodes (id, org_id, user_id, name, hostname, public_key, token_hash,
-			mesh_ip, endpoint, listen_port, allowed_ips, tags, authorized, ephemeral,
-			last_seen_at, rx_bytes, tx_bytes, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			mesh_ip, endpoint, listen_port, allowed_ips, tags, is_hub, hub_node_id,
+			authorized, ephemeral, last_seen_at, rx_bytes, tx_bytes, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		node.ID, node.OrgID, nullString(node.UserID), node.Name, node.Hostname,
 		node.PublicKey, node.TokenHash, node.MeshIP, node.Endpoint, node.ListenPort,
-		allowedIPs, tags, boolToInt(node.Authorized), boolToInt(node.Ephemeral),
+		allowedIPs, tags, boolToInt(node.IsHub), nullString(node.HubNodeID),
+		boolToInt(node.Authorized), boolToInt(node.Ephemeral),
 		node.LastSeenAt, node.RxBytes, node.TxBytes, node.CreatedAt)
 	if err != nil {
 		return nil, fmt.Errorf("store: register node: %w", err)
@@ -328,12 +332,13 @@ func (s *Store) RegisterNode(ctx context.Context, node *Node) (*Node, error) {
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO nodes (id, org_id, user_id, name, hostname, public_key, token_hash,
-			mesh_ip, endpoint, listen_port, allowed_ips, tags, authorized, ephemeral,
-			last_seen_at, rx_bytes, tx_bytes, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			mesh_ip, endpoint, listen_port, allowed_ips, tags, is_hub, hub_node_id,
+			authorized, ephemeral, last_seen_at, rx_bytes, tx_bytes, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		node.ID, node.OrgID, nullString(node.UserID), node.Name, node.Hostname,
 		node.PublicKey, node.TokenHash, node.MeshIP, node.Endpoint, node.ListenPort,
-		allowedIPs, tags, boolToInt(node.Authorized), boolToInt(node.Ephemeral),
+		allowedIPs, tags, boolToInt(node.IsHub), nullString(node.HubNodeID),
+		boolToInt(node.Authorized), boolToInt(node.Ephemeral),
 		node.LastSeenAt, node.RxBytes, node.TxBytes, node.CreatedAt)
 	if err != nil {
 		return nil, fmt.Errorf("store: register node: %w", err)
@@ -458,20 +463,191 @@ func (s *Store) ListOrgNodes(ctx context.Context, orgID string) ([]Node, error) 
 		ORDER BY created_at, id`, orgID)
 }
 
-// ListActivePeersForNode returns authorized nodes in the same organization as
-// nodeID, excluding nodeID itself.
+// ListActivePeersForNode returns authorized peers in the same organization as
+// nodeID, excluding nodeID itself. Peer selection and AllowedIPs follow the
+// organization's topology mode (mesh or hub-spoke).
 func (s *Store) ListActivePeersForNode(ctx context.Context, nodeID string) ([]Node, error) {
-	var orgID string
-	if err := s.db.QueryRowContext(ctx, `SELECT org_id FROM nodes WHERE id = ?`, nodeID).Scan(&orgID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, fmt.Errorf("store: load node org for peers: %w", err)
+	self, err := s.GetNodeByID(ctx, nodeID)
+	if err != nil {
+		return nil, err
 	}
-	return queryNodes(ctx, s.db, `
+	org, err := s.GetOrgByID(ctx, self.OrgID)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := queryNodes(ctx, s.db, `
 		SELECT `+nodeColumns+` FROM nodes
 		WHERE org_id = ? AND id <> ? AND authorized = 1
-		ORDER BY created_at, id`, orgID, nodeID)
+		ORDER BY created_at, id`, self.OrgID, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	if org.TopologyMode != "hub-spoke" {
+		return nodes, nil
+	}
+	if self.IsHub {
+		return hubSpokeHubPeers(self, org, nodes), nil
+	}
+	if self.HubNodeID != "" {
+		return hubSpokePinnedSpokePeers(self, org, nodes), nil
+	}
+	return hubSpokeUnpinnedSpokePeers(self, org, nodes), nil
+}
+
+func appendUniqueStrings(dst []string, seen map[string]struct{}, values ...string) []string {
+	for _, v := range values {
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		dst = append(dst, v)
+	}
+	return dst
+}
+
+func copyNodeWithAllowedIPs(n Node, allowed []string) Node {
+	n.AllowedIPs = allowed
+	if n.AllowedIPs == nil {
+		n.AllowedIPs = []string{}
+	}
+	return n
+}
+
+func hubSpokeHubPeers(self *Node, org *Organization, nodes []Node) []Node {
+	spokesByHub := make(map[string][]Node)
+	used := make(map[string]struct{})
+	// Reserve every directly connected peer's own /32 mesh IP so another peer's
+	// extra AllowedIPs cannot collide with it on the WireGuard interface.
+	for _, n := range nodes {
+		if n.IsHub {
+			used[n.MeshIP+"/32"] = struct{}{}
+		} else {
+			if n.HubNodeID != "" {
+				spokesByHub[n.HubNodeID] = append(spokesByHub[n.HubNodeID], n)
+			}
+			if n.HubNodeID == "" || n.HubNodeID == self.ID {
+				used[n.MeshIP+"/32"] = struct{}{}
+			}
+		}
+	}
+	peers := make([]Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.IsHub {
+			allowed := make([]string, 0, len(n.AllowedIPs))
+			peerSeen := make(map[string]struct{})
+			allowed = appendUniqueStrings(allowed, peerSeen, n.AllowedIPs...)
+			for _, spoke := range spokesByHub[n.ID] {
+				allowed = appendUniqueStrings(allowed, peerSeen, spoke.MeshIP+"/32")
+				allowed = appendUniqueStrings(allowed, peerSeen, spoke.AllowedIPs...)
+			}
+			// Avoid assigning the same exact CIDR string to two peers.
+			allowed = appendUniqueStrings([]string{}, used, allowed...)
+			peers = append(peers, copyNodeWithAllowedIPs(n, allowed))
+			continue
+		}
+		if n.HubNodeID == "" || n.HubNodeID == self.ID {
+			allowed := make([]string, 0, len(n.AllowedIPs))
+			allowed = appendUniqueStrings(allowed, used, n.AllowedIPs...)
+			peers = append(peers, copyNodeWithAllowedIPs(n, allowed))
+		}
+	}
+	return peers
+}
+
+func hubSpokePinnedSpokePeers(self *Node, org *Organization, nodes []Node) []Node {
+	var hub *Node
+	for i := range nodes {
+		if nodes[i].ID == self.HubNodeID && nodes[i].IsHub {
+			hub = &nodes[i]
+			break
+		}
+	}
+	if hub == nil {
+		return []Node{}
+	}
+	allowed := make([]string, 0)
+	seen := make(map[string]struct{})
+	allowed = appendUniqueStrings(allowed, seen, org.CIDR)
+	for _, n := range nodes {
+		allowed = appendUniqueStrings(allowed, seen, n.AllowedIPs...)
+	}
+	// If the hub itself appears in nodes its extra AllowedIPs are included above.
+	// Otherwise include them explicitly.
+	allowed = appendUniqueStrings(allowed, seen, hub.AllowedIPs...)
+	return []Node{copyNodeWithAllowedIPs(*hub, allowed)}
+}
+
+func hubSpokeUnpinnedSpokePeers(self *Node, org *Organization, nodes []Node) []Node {
+	hubs := make([]Node, 0)
+	spokesByHub := make(map[string][]Node)
+	for _, n := range nodes {
+		if n.IsHub {
+			hubs = append(hubs, n)
+			continue
+		}
+		if n.HubNodeID != "" {
+			spokesByHub[n.HubNodeID] = append(spokesByHub[n.HubNodeID], n)
+		}
+	}
+	if len(hubs) == 0 {
+		return []Node{}
+	}
+	used := make(map[string]struct{})
+	assignedToSecondary := make(map[string]struct{})
+	peers := make([]Node, 0, len(hubs))
+
+	// Primary hub: receives org.CIDR plus extra AllowedIPs not assigned to a
+	// secondary hub.
+	primary := hubs[0]
+	primaryAllowed := make([]string, 0)
+	peers = append(peers, copyNodeWithAllowedIPs(primary, primaryAllowed))
+
+	// Reserve secondary hub peer lists first so the primary hub knows which
+	// extra AllowedIPs are already routed to a secondary hub.
+	secondaryPeers := make([]Node, 0, len(hubs)-1)
+	for _, hub := range hubs[1:] {
+		allowed := make([]string, 0)
+		peerSeen := make(map[string]struct{})
+		allowed = appendUniqueStrings(allowed, peerSeen, hub.MeshIP+"/32")
+		allowed = appendUniqueStrings(allowed, peerSeen, hub.AllowedIPs...)
+		for _, spoke := range spokesByHub[hub.ID] {
+			allowed = appendUniqueStrings(allowed, peerSeen, spoke.MeshIP+"/32")
+			allowed = appendUniqueStrings(allowed, peerSeen, spoke.AllowedIPs...)
+		}
+		for _, cidr := range allowed {
+			assignedToSecondary[cidr] = struct{}{}
+		}
+		secondaryPeers = append(secondaryPeers, copyNodeWithAllowedIPs(hub, allowed))
+	}
+
+	// Primary gets org.CIDR plus every extra AllowedIP not already assigned to
+	// a secondary hub (and not equal to org.CIDR).
+	primarySeen := make(map[string]struct{})
+	primaryAllowed = appendUniqueStrings(primaryAllowed, primarySeen, org.CIDR)
+	for _, n := range nodes {
+		for _, cidr := range n.AllowedIPs {
+			if _, assigned := assignedToSecondary[cidr]; assigned {
+				continue
+			}
+			primaryAllowed = appendUniqueStrings(primaryAllowed, primarySeen, cidr)
+		}
+	}
+	// Enforce that no exact CIDR string is duplicated across peers in the
+	// response.
+	for _, cidr := range primaryAllowed {
+		used[cidr] = struct{}{}
+	}
+	peers[0] = copyNodeWithAllowedIPs(primary, primaryAllowed)
+	for i := range secondaryPeers {
+		allowed := make([]string, 0, len(secondaryPeers[i].AllowedIPs))
+		allowed = appendUniqueStrings(allowed, used, secondaryPeers[i].AllowedIPs...)
+		secondaryPeers[i] = copyNodeWithAllowedIPs(secondaryPeers[i], allowed)
+	}
+	peers = append(peers, secondaryPeers...)
+	return peers
 }
 
 // UpdateNodeSync updates runtime synchronization fields reported by a node.
@@ -488,7 +664,8 @@ func (s *Store) UpdateNodeSync(ctx context.Context, nodeID, endpoint string, lis
 }
 
 // UpdateNode updates administrative node fields (name, authorized, tags,
-// allowed_ips).
+// allowed_ips, hub designation and hub pin). Demoting a hub clears
+// hub_node_id on all nodes in the same organization referencing it.
 func (s *Store) UpdateNode(ctx context.Context, node *Node) error {
 	if node == nil {
 		return errors.New("store: nil node")
@@ -501,15 +678,42 @@ func (s *Store) UpdateNode(ctx context.Context, node *Node) error {
 	if err != nil {
 		return fmt.Errorf("store: encode node allowed_ips: %w", err)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin update node: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var orgID string
+	if err := tx.QueryRowContext(ctx, `SELECT org_id FROM nodes WHERE id = ?`, node.ID).Scan(&orgID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("store: load node org for update: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `
 		UPDATE nodes
-		SET name = ?, authorized = ?, tags = ?, allowed_ips = ?
+		SET name = ?, authorized = ?, tags = ?, allowed_ips = ?, is_hub = ?, hub_node_id = ?
 		WHERE id = ?`,
-		node.Name, boolToInt(node.Authorized), tags, allowedIPs, node.ID)
+		node.Name, boolToInt(node.Authorized), tags, allowedIPs,
+		boolToInt(node.IsHub), nullString(node.HubNodeID), node.ID)
 	if err != nil {
 		return fmt.Errorf("store: update node: %w", err)
 	}
-	return requireAffected(res, "node")
+	if err := requireAffected(res, "node"); err != nil {
+		return err
+	}
+	if !node.IsHub {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE nodes SET hub_node_id = NULL
+			WHERE org_id = ? AND hub_node_id = ?`, orgID, node.ID); err != nil {
+			return fmt.Errorf("store: clear spoke hub references: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit update node: %w", err)
+	}
+	return nil
 }
 
 // DeleteNode removes a node.

@@ -125,6 +125,63 @@ func (s *Server) handleCreateOrg(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, org)
 }
 
+type updateOrgRequest struct {
+	Name         *string `json:"name"`
+	TopologyMode *string `json:"topology_mode"`
+}
+
+func (s *Server) handleUpdateOrg(w http.ResponseWriter, r *http.Request) {
+	_, user, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	orgID := r.PathValue("orgId")
+	if !s.requireOrgAccess(w, r, user, orgID, "admin") {
+		return
+	}
+	org, err := s.Store.GetOrgByID(r.Context(), orgID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "organization not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load organization")
+		return
+	}
+	var req updateOrgRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	name := org.Name
+	if req.Name != nil {
+		name = strings.TrimSpace(*req.Name)
+		if name == "" {
+			writeError(w, http.StatusBadRequest, "name cannot be empty")
+			return
+		}
+	}
+	topologyMode := org.TopologyMode
+	if req.TopologyMode != nil {
+		topologyMode = strings.TrimSpace(*req.TopologyMode)
+		if topologyMode != "mesh" && topologyMode != "hub-spoke" {
+			writeError(w, http.StatusBadRequest, "topology_mode must be mesh or hub-spoke")
+			return
+		}
+	}
+	updated, err := s.Store.UpdateOrg(r.Context(), orgID, name, topologyMode)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "organization not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit(r, user.ID, "", "org_updated", "org="+orgID+" topology_mode="+updated.TopologyMode)
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := s.currentUser(w, r)
 	if !ok {
@@ -408,6 +465,8 @@ type updateNodeRequest struct {
 	Authorized *bool     `json:"authorized"`
 	Tags       *[]string `json:"tags"`
 	AllowedIPs *[]string `json:"allowed_ips"`
+	IsHub      *bool     `json:"is_hub"`
+	HubNodeID  *string   `json:"hub_node_id"`
 }
 
 func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
@@ -467,6 +526,41 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 			normalized = append(normalized, ipn.String())
 		}
 		node.AllowedIPs = normalized
+	}
+	if req.IsHub != nil {
+		node.IsHub = *req.IsHub
+		if node.IsHub {
+			node.HubNodeID = ""
+		}
+	}
+	if req.HubNodeID != nil {
+		hubNodeID := strings.TrimSpace(*req.HubNodeID)
+		if hubNodeID == "" {
+			node.HubNodeID = ""
+		} else {
+			if node.IsHub {
+				writeError(w, http.StatusBadRequest, "a hub node cannot be pinned to another hub")
+				return
+			}
+			if hubNodeID == node.ID {
+				writeError(w, http.StatusBadRequest, "a node cannot be pinned to itself")
+				return
+			}
+			target, err := s.Store.GetNodeByID(r.Context(), hubNodeID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					writeError(w, http.StatusBadRequest, "hub_node_id must reference a hub in the same organization")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, "failed to load hub node")
+				return
+			}
+			if target.OrgID != node.OrgID || !target.IsHub || !target.Authorized {
+				writeError(w, http.StatusBadRequest, "hub_node_id must reference an authorized hub in the same organization")
+				return
+			}
+			node.HubNodeID = target.ID
+		}
 	}
 	if err := s.Store.UpdateNode(r.Context(), node); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update node")

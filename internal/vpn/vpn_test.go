@@ -15,14 +15,16 @@ import (
 )
 
 type mockLinks struct {
-	mu           sync.Mutex
-	ensured      []string
-	addresses    []string
-	mtus         []int
-	up           []string
-	routes       [][]string
-	deleted      []string
-	routeHistory [][]string
+	mu            sync.Mutex
+	ensured       []string
+	addresses     []string
+	mtus          []int
+	up            []string
+	routes        [][]string
+	deleted       []string
+	routeHistory  [][]string
+	forwarding    int
+	forwardingErr error
 }
 
 func (m *mockLinks) EnsureWireGuardLink(name string) error {
@@ -67,6 +69,19 @@ func (m *mockLinks) DeleteLink(name string) error {
 	defer m.mu.Unlock()
 	m.deleted = append(m.deleted, name)
 	return nil
+}
+
+func (m *mockLinks) EnableIPForwarding() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.forwarding++
+	return m.forwardingErr
+}
+
+func (m *mockLinks) forwardingCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.forwarding
 }
 
 func (m *mockLinks) snapshot() (addresses []string, mtus []int, routes [][]string, deleted []string) {
@@ -428,6 +443,208 @@ func TestDaemonRegistrationSyncAndShutdown(t *testing.T) {
 	_, _, _, deleted := links.snapshot()
 	if !reflect.DeepEqual(deleted, []string{"wg-test"}) {
 		t.Fatalf("deleted links = %v, want [wg-test]", deleted)
+	}
+}
+
+func TestDaemonSyncHubEnablesIPForwardingOnce(t *testing.T) {
+	key, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := PeerConfig{
+		NodeID:    "peer-1",
+		PublicKey: key.PublicKey().String(),
+		MeshIP:    "100.64.1.30",
+	}
+	stateDir := t.TempDir()
+	if err := SaveState(stateDir, &State{
+		NodeID:    "node-hub",
+		NodeToken: "hub-token",
+		MeshIP:    "100.64.1.31",
+		OrgCIDR:   "100.64.1.0/24",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var syncHits int
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/vpn/sync":
+			mu.Lock()
+			syncHits++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(SyncResponse{
+				NodeID:       "node-hub",
+				MeshIP:       "100.64.1.31",
+				OrgCIDR:      "100.64.1.0/24",
+				Authorized:   true,
+				TopologyMode: "hub-spoke",
+				IsHub:        true,
+				Peers:        []PeerConfig{peer},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	links := &mockLinks{}
+	wg := &mockWG{}
+	cfg := DaemonConfig{
+		ServerURL:    server.URL,
+		Interface:    "wg0",
+		StateDir:     stateDir,
+		SyncInterval: 10 * time.Millisecond,
+	}
+	daemon := NewDaemon(cfg, links, wg, NewControlClient(server.URL))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- daemon.Start(ctx) }()
+
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return syncHits >= 3 && links.forwardingCalls() >= 1
+	}, "hub sync to enable forwarding")
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Start returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for shutdown")
+	}
+	if got := links.forwardingCalls(); got != 1 {
+		t.Fatalf("EnableIPForwarding calls = %d, want 1", got)
+	}
+	saved, err := LoadState(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.TopologyMode != "hub-spoke" || !saved.IsHub {
+		t.Fatalf("saved topology state = %q/%v, want hub-spoke/true", saved.TopologyMode, saved.IsHub)
+	}
+}
+
+func TestDaemonSyncSpokeDoesNotEnableIPForwarding(t *testing.T) {
+	key, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := PeerConfig{
+		NodeID:    "peer-1",
+		PublicKey: key.PublicKey().String(),
+		MeshIP:    "100.64.1.40",
+	}
+	stateDir := t.TempDir()
+	if err := SaveState(stateDir, &State{
+		NodeID:    "node-spoke",
+		NodeToken: "spoke-token",
+		MeshIP:    "100.64.1.41",
+		OrgCIDR:   "100.64.1.0/24",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var syncHits int
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/vpn/sync":
+			mu.Lock()
+			syncHits++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(SyncResponse{
+				NodeID:       "node-spoke",
+				MeshIP:       "100.64.1.41",
+				OrgCIDR:      "100.64.1.0/24",
+				Authorized:   true,
+				TopologyMode: "hub-spoke",
+				IsHub:        false,
+				Peers:        []PeerConfig{peer},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	links := &mockLinks{}
+	wg := &mockWG{}
+	cfg := DaemonConfig{
+		ServerURL:    server.URL,
+		Interface:    "wg0",
+		StateDir:     stateDir,
+		SyncInterval: 10 * time.Millisecond,
+	}
+	daemon := NewDaemon(cfg, links, wg, NewControlClient(server.URL))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- daemon.Start(ctx) }()
+
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return syncHits >= 3
+	}, "spoke syncs")
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Start returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for shutdown")
+	}
+	if got := links.forwardingCalls(); got != 0 {
+		t.Fatalf("EnableIPForwarding calls = %d, want 0", got)
+	}
+	saved, err := LoadState(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.TopologyMode != "hub-spoke" || saved.IsHub {
+		t.Fatalf("saved topology state = %q/%v, want hub-spoke/false", saved.TopologyMode, saved.IsHub)
+	}
+}
+
+func TestBuildPeerConfigsDeduplicatesAllowedIPs(t *testing.T) {
+	key, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers := []PeerConfig{{
+		NodeID:    "peer-dedup",
+		PublicKey: key.PublicKey().String(),
+		MeshIP:    "100.64.1.50",
+		AllowedIPs: []string{
+			"100.64.1.50/32", // same as mesh IP host /32
+			"10.10.0.0/24",
+			"10.10.0.0/24",   // exact duplicate
+			"10.10.0.123/24", // unmasked equivalent of 10.10.0.0/24
+			"192.168.5.0/24",
+		},
+	}}
+	configs, err := buildPeerConfigs(peers)
+	if err != nil {
+		t.Fatalf("buildPeerConfigs: %v", err)
+	}
+	if len(configs) != 1 {
+		t.Fatalf("peer configs = %d, want 1", len(configs))
+	}
+	got := make([]string, 0, len(configs[0].AllowedIPs))
+	for _, ipn := range configs[0].AllowedIPs {
+		got = append(got, ipn.String())
+	}
+	want := []string{"100.64.1.50/32", "10.10.0.0/24", "192.168.5.0/24"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("AllowedIPs = %v, want %v", got, want)
 	}
 }
 

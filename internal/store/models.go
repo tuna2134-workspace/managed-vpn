@@ -54,12 +54,13 @@ type FederatedIdentity struct {
 
 // Organization is a tenant with its own mesh CIDR.
 type Organization struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Slug      string `json:"slug"`
-	CIDR      string `json:"cidr"`
-	DNSDomain string `json:"dns_domain"`
-	CreatedAt int64  `json:"created_at"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Slug         string `json:"slug"`
+	CIDR         string `json:"cidr"`
+	DNSDomain    string `json:"dns_domain"`
+	TopologyMode string `json:"topology_mode"`
+	CreatedAt    int64  `json:"created_at"`
 }
 
 // OrgMember is a user's membership in an organization.
@@ -102,6 +103,8 @@ type Node struct {
 	ListenPort int      `json:"listen_port"`
 	AllowedIPs []string `json:"allowed_ips"`
 	Tags       []string `json:"tags"`
+	IsHub      bool     `json:"is_hub"`
+	HubNodeID  string   `json:"hub_node_id"`
 	Authorized bool     `json:"authorized"`
 	Ephemeral  bool     `json:"ephemeral"`
 	LastSeenAt int64    `json:"last_seen_at"`

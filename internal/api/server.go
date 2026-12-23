@@ -74,6 +74,7 @@ func (s *Server) routes() {
 	// Organizations, members, keys and nodes
 	m.HandleFunc("GET /api/v1/orgs", s.handleListOrgs)
 	m.HandleFunc("POST /api/v1/orgs", s.handleCreateOrg)
+	m.HandleFunc("PATCH /api/v1/orgs/{orgId}", s.handleUpdateOrg)
 	m.HandleFunc("GET /api/v1/orgs/{orgId}/members", s.handleListMembers)
 	m.HandleFunc("POST /api/v1/orgs/{orgId}/members", s.handleAddMember)
 	m.HandleFunc("PATCH /api/v1/orgs/{orgId}/members/{userId}", s.handleUpdateMemberRole)

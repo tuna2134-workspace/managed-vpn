@@ -122,11 +122,14 @@ func runDown(args []string) error {
 }
 
 type statusOutput struct {
-	Interface string     `json:"interface"`
-	State     *vpn.State `json:"state,omitempty"`
-	RxBytes   int64      `json:"rx_bytes"`
-	TxBytes   int64      `json:"tx_bytes"`
-	Error     string     `json:"error,omitempty"`
+	Interface    string     `json:"interface"`
+	State        *vpn.State `json:"state,omitempty"`
+	TopologyMode string     `json:"topology_mode,omitempty"`
+	IsHub        bool       `json:"is_hub"`
+	Role         string     `json:"role,omitempty"`
+	RxBytes      int64      `json:"rx_bytes"`
+	TxBytes      int64      `json:"tx_bytes"`
+	Error        string     `json:"error,omitempty"`
 }
 
 func runStatus(args []string) error {
@@ -142,7 +145,21 @@ func runStatus(args []string) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	out.State = st
+	if st != nil {
+		// Never expose the secret node bearer token in status output.
+		redacted := *st
+		redacted.NodeToken = ""
+		out.State = &redacted
+		out.TopologyMode = st.TopologyMode
+		out.IsHub = st.IsHub
+		if st.TopologyMode == "hub-spoke" {
+			if st.IsHub {
+				out.Role = "hub"
+			} else {
+				out.Role = "spoke"
+			}
+		}
+	}
 
 	wg := vpn.NewWireGuardManager()
 	defer wg.Close()

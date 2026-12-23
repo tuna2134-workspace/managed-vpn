@@ -168,20 +168,12 @@ func hostCIDR(ip string) (string, error) {
 	return parsed.String() + "/128", nil
 }
 
-// ConfigureDevice applies the private key, listen port, and full peer set to
-// the WireGuard interface identified by iface.
-func (m *WireGuardManager) ConfigureDevice(iface string, privateKey wgtypes.Key, listenPort int, peers []PeerConfig) error {
-	cfg := wgtypes.Config{
-		PrivateKey:   &privateKey,
-		ListenPort:   &listenPort,
-		ReplacePeers: true,
-		Peers:        make([]wgtypes.PeerConfig, 0, len(peers)),
-	}
-
+func buildPeerConfigs(peers []PeerConfig) ([]wgtypes.PeerConfig, error) {
+	out := make([]wgtypes.PeerConfig, 0, len(peers))
 	for _, p := range peers {
 		pub, err := wgtypes.ParseKey(strings.TrimSpace(p.PublicKey))
 		if err != nil {
-			return fmt.Errorf("parse public key for peer %q: %w", p.NodeID, err)
+			return nil, fmt.Errorf("parse public key for peer %q: %w", p.NodeID, err)
 		}
 		pc := wgtypes.PeerConfig{
 			PublicKey:         pub,
@@ -190,26 +182,35 @@ func (m *WireGuardManager) ConfigureDevice(iface string, privateKey wgtypes.Key,
 
 		meshCIDR, err := hostCIDR(p.MeshIP)
 		if err != nil {
-			return fmt.Errorf("parse mesh ip for peer %q: %w", p.NodeID, err)
+			return nil, fmt.Errorf("parse mesh ip for peer %q: %w", p.NodeID, err)
 		}
 		meshNet, err := parseAllowedIP(meshCIDR)
 		if err != nil {
-			return fmt.Errorf("parse mesh ip for peer %q: %w", p.NodeID, err)
+			return nil, fmt.Errorf("parse mesh ip for peer %q: %w", p.NodeID, err)
 		}
-		pc.AllowedIPs = append(pc.AllowedIPs, meshNet)
+		seenAllowed := make(map[string]struct{}, 1+len(p.AllowedIPs))
+		addAllowed := func(network net.IPNet) {
+			key := normalizeIPNet(&network)
+			if _, ok := seenAllowed[key]; ok {
+				return
+			}
+			seenAllowed[key] = struct{}{}
+			pc.AllowedIPs = append(pc.AllowedIPs, network)
+		}
+		addAllowed(meshNet)
 
 		for _, extra := range p.AllowedIPs {
 			allowed, err := parseAllowedIP(extra)
 			if err != nil {
-				return fmt.Errorf("parse allowed ip %q for peer %q: %w", extra, p.NodeID, err)
+				return nil, fmt.Errorf("parse allowed ip %q for peer %q: %w", extra, p.NodeID, err)
 			}
-			pc.AllowedIPs = append(pc.AllowedIPs, allowed)
+			addAllowed(allowed)
 		}
 
 		if strings.TrimSpace(p.Endpoint) != "" {
 			endpoint, err := net.ResolveUDPAddr("udp", strings.TrimSpace(p.Endpoint))
 			if err != nil {
-				return fmt.Errorf("resolve endpoint %q for peer %q: %w", p.Endpoint, p.NodeID, err)
+				return nil, fmt.Errorf("resolve endpoint %q for peer %q: %w", p.Endpoint, p.NodeID, err)
 			}
 			pc.Endpoint = endpoint
 		}
@@ -220,7 +221,23 @@ func (m *WireGuardManager) ConfigureDevice(iface string, privateKey wgtypes.Key,
 		}
 		pc.PersistentKeepaliveInterval = &keepalive
 
-		cfg.Peers = append(cfg.Peers, pc)
+		out = append(out, pc)
+	}
+	return out, nil
+}
+
+// ConfigureDevice applies the private key, listen port, and full peer set to
+// the WireGuard interface identified by iface.
+func (m *WireGuardManager) ConfigureDevice(iface string, privateKey wgtypes.Key, listenPort int, peers []PeerConfig) error {
+	peerConfigs, err := buildPeerConfigs(peers)
+	if err != nil {
+		return err
+	}
+	cfg := wgtypes.Config{
+		PrivateKey:   &privateKey,
+		ListenPort:   &listenPort,
+		ReplacePeers: true,
+		Peers:        peerConfigs,
 	}
 
 	client, err := m.getClient()

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
+  Badge,
   Box,
   Button,
   Flex,
@@ -219,6 +220,7 @@ export function AdminOrgsPage() {
                 <Table.ColumnHeader>Name</Table.ColumnHeader>
                 <Table.ColumnHeader>Slug</Table.ColumnHeader>
                 <Table.ColumnHeader>CIDR</Table.ColumnHeader>
+                <Table.ColumnHeader>Topology</Table.ColumnHeader>
                 <Table.ColumnHeader>DNS Domain</Table.ColumnHeader>
                 <Table.ColumnHeader>Created</Table.ColumnHeader>
               </Table.Row>
@@ -240,6 +242,19 @@ export function AdminOrgsPage() {
                     <Text fontSize="sm" fontFamily="mono">
                       {org.cidr}
                     </Text>
+                  </Table.Cell>
+                  <Table.Cell>
+                    <Badge
+                      size="sm"
+                      variant="subtle"
+                      colorPalette={
+                        org.topology_mode === "hub-spoke" ? "blue" : "gray"
+                      }
+                    >
+                      {org.topology_mode === "hub-spoke"
+                        ? "hub-spoke"
+                        : "mesh"}
+                    </Badge>
                   </Table.Cell>
                   <Table.Cell>
                     <Text fontSize="sm" fontFamily="mono">

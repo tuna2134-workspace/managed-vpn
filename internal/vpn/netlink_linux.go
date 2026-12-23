@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"syscall"
 
@@ -175,6 +176,15 @@ func (m *NetlinkLinkManager) ReconcileRoutes(name string, cidrs []string) error 
 		if err := netlink.RouteDel(&route); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return fmt.Errorf("delete stale route %s on %q: %w", key, name, err)
 		}
+	}
+	return nil
+}
+
+// EnableIPForwarding enables IPv4 forwarding via the kernel sysctl procfs
+// interface so a Hub node can route traffic between WireGuard peers.
+func (m *NetlinkLinkManager) EnableIPForwarding() error {
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0644); err != nil {
+		return fmt.Errorf("enable ipv4 forwarding: %w", err)
 	}
 	return nil
 }

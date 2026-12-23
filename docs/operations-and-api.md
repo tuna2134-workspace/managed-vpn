@@ -1,0 +1,236 @@
+# 運用・CLI・REST API リファレンス
+
+このドキュメントでは、サーバーの環境変数、`vpnclient` CLI、組織ロール、REST API エンドポイントをまとめます。
+
+## 1. サーバー環境変数
+
+設定は `internal/config/config.go` で読み込まれます。各変数は `MANAGED_VPN_` 接頭辞付き（例: `MANAGED_VPN_LISTEN_ADDR`）と接頭辞なし（例: `LISTEN_ADDR`）の両方を受け付け、**接頭辞付きが優先**されます。値は前後の空白がトリムされ、空文字は未設定として扱われます。
+
+| 変数名（接頭辞なし / `MANAGED_VPN_` 付き） | 既定値 | 説明 |
+| --- | --- | --- |
+| `LISTEN_ADDR` | `:8080` | HTTP サーバーのリッスンアドレス |
+| `DB_PATH` | `managed-vpn.db` | SQLite データベースファイルのパス。WAL モード・外部キー制約・busy timeout 5000ms で開く |
+| `BASE_URL` | `http://localhost:8080` | 外部から見えるベース URL。末尾の `/` は除去して保持。OIDC Redirect URL、CSRF の Origin 検証に使用 |
+| `SECURE_COOKIES` | `false` | `true` でセッションクッキーを `__Host-sid`、OIDC フロークッキーを `__Host-oidc` にし、`Secure` 属性を付与。`strconv.ParseBool` で解釈（`true`/`false`/`1`/`0` など） |
+| `SESSION_IDLE_TIMEOUT` | `30m` | セッションのアイドルタイムアウト（Go duration 形式）。正の値のみ |
+| `SESSION_ABSOLUTE_TIMEOUT` | `8h` | セッションの絶対タイムアウト（Go duration 形式）。正の値のみ。`SESSION_IDLE_TIMEOUT` 以上である必要あり |
+| `AUDIT_SALT` | 未設定時は起動時にランダム生成 | 監査ログのセッション相関ハッシュ用ソルト。未設定だと六角文字列 64 文字（32 バイト）を生成。再起動をまたいで監査相関を維持したい場合は固定値を設定 |
+| `STATIC_DIR` | `web/dist` | ビルド済み Web UI（SPA）を配信するディレクトリ。空にすると SPA 配信なし |
+
+バリデーション:
+
+- `SECURE_COOKIES` が不正な bool 文字列 → 起動エラー
+- `SESSION_IDLE_TIMEOUT` / `SESSION_ABSOLUTE_TIMEOUT` が Go duration として不正、または `<= 0` → 起動エラー
+- `SESSION_IDLE_TIMEOUT > SESSION_ABSOLUTE_TIMEOUT` → 起動エラー（例: `SESSION_IDLE_TIMEOUT (30m0s) must not exceed SESSION_ABSOLUTE_TIMEOUT (8h0m0s)`）
+- `BASE_URL` が空になった場合は既定値 `http://localhost:8080` にフォールバック
+
+起動例:
+
+```bash
+MANAGED_VPN_LISTEN_ADDR=:8080 \
+MANAGED_VPN_DB_PATH=/var/lib/managed-vpn/managed-vpn.db \
+MANAGED_VPN_BASE_URL=https://vpn.example.com \
+MANAGED_VPN_SECURE_COOKIES=true \
+MANAGED_VPN_AUDIT_SALT='replace-with-fixed-random-secret' \
+MANAGED_VPN_STATIC_DIR=/opt/managed-vpn/web/dist \
+./bin/managed-vpn-server
+```
+
+サーバーは `SIGINT` / `SIGTERM` で最大 10 秒のグレースフルシャットダウンを行います。HTTP サーバーのタイムアウトは ReadHeader 10s、Read 30s、Write 30s、Idle 120s です。
+
+## 2. `vpnclient` CLI
+
+`cmd/vpnclient/main.go` は `up` / `down` / `status` の 3 サブコマンドを提供します。Linux 上で root または `CAP_NET_ADMIN` 権限で実行してください。
+
+### `vpnclient up`
+
+ノードを登録（初回）または既存状態を読み込み、WireGuard インターフェースを起動してコントロールプレーンと同期し続けます。`SIGINT` / `SIGTERM` 受信時にリンクを削除して終了します。
+
+| フラグ | 既定値 | 必須 | 説明 |
+| --- | --- | --- | --- |
+| `--server` | なし | はい | コントロールプレーンのベース URL（例: `https://vpn.example.com`） |
+| `--auth-key` | なし | はい | ノード登録用の事前認証キー（`vpk_...`）。既存状態がある場合は初回登録にのみ使用 |
+| `--hostname` | システムのホスト名 | いいえ | ノードのホスト名。省略時は OS のホスト名を使用 |
+| `--iface` | `wg0` | いいえ | WireGuard インターフェース名 |
+| `--port` | `51820` | いいえ | WireGuard のリッスンポート（UDP） |
+| `--endpoint` | 空 | いいえ | 対向ノードに広告する `host:port`。空の場合、同期時にサーバーが送信元 IP とポートから補完 |
+| `--state-dir` | `/var/lib/managed-vpn` | いいえ | 秘密鍵・ノードトークン・状態を保存するディレクトリ（鍵ファイルは `0600`） |
+| `--sync-interval` | `5s` | いいえ | コントロールプレーンへの同期間隔（Go duration） |
+
+内部的に MTU は `1420`（`DefaultMTU`）を使用します。
+
+### `vpnclient down`
+
+指定した WireGuard リンクを削除します。
+
+| フラグ | 既定値 | 説明 |
+| --- | --- | --- |
+| `--iface` | `wg0` | 削除する WireGuard インターフェース名 |
+
+（状態ディレクトリのファイルは残るため、次回 `up` 時に同じノード ID・鍵を再利用できます。）
+
+### `vpnclient status`
+
+保存済み状態と WireGuard デバイスの統計を JSON で標準出力に表示します。
+
+| フラグ | 既定値 | 説明 |
+| --- | --- | --- |
+| `--iface` | `wg0` | 統計を取得するインターフェース名 |
+| `--state-dir` | `/var/lib/managed-vpn` | 状態ファイルを読み込むディレクトリ |
+
+出力例:
+
+```json
+{
+  "interface": "wg0",
+  "state": {
+    "node_id": "...",
+    "mesh_ip": "100.64.1.2",
+    "org_cidr": "100.64.1.0/24",
+    "dns_domain": "default.mesh",
+    "topology_mode": "hub-spoke",
+    "is_hub": false
+  },
+  "topology_mode": "hub-spoke",
+  "is_hub": false,
+  "role": "spoke",
+  "rx_bytes": 12345,
+  "tx_bytes": 67890
+}
+```
+
+（秘密情報である `node_token` は `vpnclient status` の出力からは除外されます。）
+
+`topology_mode` と `is_hub` は保存済み状態から引き継がれ、`hub-spoke` モードでは `role` が `hub` または `spoke` になります。統計取得に失敗した場合は `error` フィールドにエラー文字列が入ります。
+
+## 3. ロールと権限
+
+### 組織ロール（`org_members.role`）
+
+| ロール | 説明・主な権限 |
+| --- | --- |
+| `owner` | 組織の最上位ロール。メンバーのロール変更、`owner` の追加・削除、`admin` ができる操作すべてを実行可能 |
+| `admin` | 組織管理者。事前認証キーの一覧・作成・失効、ノードの一覧・更新（認可・タグ・AllowedIPs・トポロジー関連設定）・削除、メンバー追加、`owner` 以外のメンバー削除、組織設定の変更（トポロジーモード等）が可能 |
+| `member` | 一般メンバー。所属組織の一覧、メンバー一覧、ノード一覧などの参照のみ可能。キー管理やノード変更は不可 |
+
+実装上、`owner` の追加・`owner` のロール変更・`owner` の削除には `owner` 権限（または System Admin）が必要です。メンバー追加（`POST /members`）は `admin` 以上、ロール変更（`PATCH /members/{userId}`）は `owner` のみ、メンバー削除（`DELETE /members/{userId}`）は `admin` 以上（対象が `owner` の場合は `owner` が必要）です。
+
+### System Admin（`users.is_system_admin`）
+
+- すべての組織へのアクセス権（組織ロールのチェックをバイパス）
+- 組織の作成（`POST /api/v1/orgs`）と全組織の一覧取得
+- OIDC プロバイダーの管理（`/api/v1/admin/oidc/providers`）
+- 全組織の監査ログ参照（`GET /api/v1/admin/audit-logs`）
+
+初期セットアップ（`POST /api/v1/setup/init`）で作成される最初のユーザーは System Admin かつ初期組織の `owner` になります。
+
+## 4. REST API リファレンス
+
+すべての API レスポンスは JSON（`Content-Type: application/json`）で、`/api/` 配下は `Cache-Control: no-store` です。エラーは `{"error":"..."}` 形式です。
+
+ブラウザセッションで認証するエンドポイントはセッションクッキー（`__Host-sid` または `sid`）を使います。状態変更（`POST` / `PUT` / `PATCH` / `DELETE`）には `X-Requested-With: managed-vpn` が必須で、`Origin` が送られる場合は `BASE_URL` またはリクエスト `Host` と一致する必要があります。`/api/v1/vpn/*` はノードの Bearer トークンで認証し、CSRF チェック対象外です。
+
+### セットアップ
+
+| メソッド | パス | 認証 | 説明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/setup/status` | 不要 | `{ "initialized": bool }`。ユーザーが 1 人以上いれば `true` |
+| `POST` | `/api/v1/setup/init` | 不要（未初期化時のみ） | 本体 `{ "username", "email", "password", "org_name" }`。System Admin と初期組織を作成しセッションを開始。`201 { "user", "organization" }`。初期化済みなら `409` |
+
+### 認証・セッション
+
+| メソッド | パス | 認証 | 説明 |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/auth/login` | 不要 | 本体 `{ "identifier", "password" }`（ユーザー名またはメール）。成功でセッションクッキー設定、`200 { "user" }`。失敗は一律 `401 invalid credentials` |
+| `POST` | `/api/v1/auth/logout` | 任意 | セッション失効、クッキー削除、`Clear-Site-Data` 付与。`204` |
+| `GET` | `/api/v1/auth/me` | セッション | `{ "user", "organizations": [...], "federated_identities": [...] }` |
+| `POST` | `/api/v1/auth/change-password` | セッション | 本体 `{ "current_password", "new_password" }`。現在のパスワード確認、更新、セッションローテーション、他セッション失効。`200 { "ok": true }` |
+| `GET` | `/api/v1/auth/sessions` | セッション | 自分の有効セッション一覧。`current: true` で現在のセッションを表示 |
+| `DELETE` | `/api/v1/auth/sessions/{sessionId}` | セッション | 自分の指定セッションを失効。`204`（現在のセッションならクッキー削除） |
+| `GET` | `/api/v1/auth/oidc/providers` | 不要 | 有効な OIDC プロバイダーの公開一覧（`id`, `name`） |
+| `GET` | `/api/v1/auth/oidc/{providerId}/login` | 不要 | OIDC ログインフローを開始し IdP の認可 URL へリダイレクト |
+| `GET` | `/api/v1/auth/oidc/{providerId}/link` | セッション | 認証済みユーザーに OIDC ID をリンクするフローを開始 |
+| `GET` | `/api/v1/auth/oidc/{providerId}/callback` | フロークッキー | ログイン / リンクのコールバック。成功時 `/` または `/settings/security` へリダイレクト |
+| `DELETE` | `/api/v1/auth/oidc/identities/{identityId}` | セッション | リンク済み OIDC ID を解除（パスワードまたは他の ID が必要） |
+
+### 組織・メンバー
+
+| メソッド | パス | 必要権限 | 説明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/orgs` | セッション | 所属組織の一覧（System Admin は全組織）。`{ "organizations": [...] }` |
+| `POST` | `/api/v1/orgs` | System Admin | 本体 `{ "name", "slug", "cidr"?, "dns_domain"? }`。`201` で作成組織。CIDR 未指定時は `100.64.0.0/10` から空き `/24` を自動割当 |
+| `PATCH` | `/api/v1/orgs/{orgId}` | 組織 `admin`/`owner` または System Admin | Hub-Spoke 拡張（SPEC Section 6）。本体 `{ "name"?, "topology_mode"? }`。`topology_mode` は `"mesh"` または `"hub-spoke"` |
+| `GET` | `/api/v1/orgs/{orgId}/members` | 組織 `member` 以上 | メンバー一覧 `{ "members": [...] }` |
+| `POST` | `/api/v1/orgs/{orgId}/members` | 組織 `admin` 以上（`owner` 付与は `owner`） | 本体 `{ "identifier", "role" }`。ユーザー名またはメールで追加。`201` |
+| `PATCH` | `/api/v1/orgs/{orgId}/members/{userId}` | 組織 `owner` または System Admin | 本体 `{ "role" }`（`owner`/`admin`/`member`） |
+| `DELETE` | `/api/v1/orgs/{orgId}/members/{userId}` | 組織 `admin` 以上（対象 `owner` は `owner`） | メンバー削除。`204` |
+
+### 事前認証キー
+
+| メソッド | パス | 必要権限 | 説明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/orgs/{orgId}/keys` | 組織 `admin` 以上 | キー一覧 `{ "keys": [...] }`（ハッシュや生キーは含まれない） |
+| `POST` | `/api/v1/orgs/{orgId}/keys` | 組織 `admin` 以上 | 本体 `{ "reusable", "ephemeral", "expires_in_hours", "tags" }`。`201 { "key", "raw_key" }`（`raw_key` は一度だけ返る） |
+| `DELETE` | `/api/v1/orgs/{orgId}/keys/{keyId}` | 組織 `admin` 以上 | キーを失効。`204` |
+
+### ノード（VPN クライアント）
+
+| メソッド | パス | 必要権限 | 説明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/orgs/{orgId}/nodes` | 組織 `member` 以上 | ノード一覧 `{ "nodes": [...] }` |
+| `PATCH` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | 本体 `{ "name"?, "authorized"?, "tags"?, "allowed_ips"? }`。Hub-Spoke 拡張で `is_hub`（bool）と `hub_node_id`（文字列、`""` で固定解除）も受け付ける。返却値は更新後のノード |
+| `DELETE` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | ノード削除。`204` |
+
+Hub-Spoke 拡張の入力検証（SPEC Section 6）:
+
+- `hub_node_id` に空文字以外を指定する場合、同一組織に存在する承認済みの Hub ノード（`is_hub = true`）であり、自分自身でないこと。
+- Hub ノード自身は `hub_node_id` を持てない。
+- `is_hub` を `false` に降格すると、組織内でそのノードを参照している `hub_node_id` はクリアされる。
+- ノード更新の応答は更新後のノード（`is_hub` / `hub_node_id` を含む）。VPN register/sync の応答には `topology_mode` と `is_hub` が含まれます（下記参照）。
+
+### System Admin
+
+| メソッド | パス | 説明 |
+| --- | --- | --- |
+| `GET` | `/api/v1/admin/oidc/providers` | 全 OIDC プロバイダー一覧（クライアントシークレットは返さない） |
+| `POST` | `/api/v1/admin/oidc/providers` | OIDC プロバイダー作成。本体 `{ "name", "issuer_url", "client_id", "client_secret", "scopes"?, "allow_jit_provisioning"?, "default_org_id"?, "enabled"? }`。`201` |
+| `PATCH` | `/api/v1/admin/oidc/providers/{id}` | OIDC プロバイダー更新（部分更新、`client_secret` は空でなければ更新） |
+| `DELETE` | `/api/v1/admin/oidc/providers/{id}` | OIDC プロバイダー削除。`204`（リンク済み ID も削除） |
+| `GET` | `/api/v1/admin/audit-logs` | 直近の監査ログ。クエリ `?limit=`（既定 100、最大 1000）。`{ "audit_logs": [...], "logs": [...] }` |
+
+### VPN ノード API（Bearer ノードトークン）
+
+ブラウザセッションではなく、登録時に発行されるノードトークンを `Authorization: Bearer <node_token>` ヘッダーで送信します。CSRF ヘッダーは不要です。
+
+| メソッド | パス | 説明 |
+| --- | --- | --- |
+| `POST` | `/api/v1/vpn/register` | 本体 `{ "auth_key", "public_key", "hostname", "listen_port", "endpoint" }`。事前認証キーでノードを登録し、`201 { "node_id", "node_token", "mesh_ip", "org_cidr", "dns_domain", "peers": [...] }`。Hub-Spoke 拡張で `"topology_mode"` と `"is_hub"` も含む |
+| `POST` | `/api/v1/vpn/sync` | `Authorization: Bearer <node_token>`、本体 `{ "endpoint", "listen_port", "rx_bytes", "tx_bytes" }`。`200 { "node_id", "mesh_ip", "org_cidr", "authorized", "peers": [...] }`。Hub-Spoke 拡張で `"topology_mode"` と `"is_hub"` も含む |
+
+ピア要素の形式:
+
+```json
+{
+  "node_id": "...",
+  "name": "hostname",
+  "public_key": "<base64>",
+  "mesh_ip": "100.64.1.3",
+  "endpoint": "203.0.113.10:51820",
+  "allowed_ips": ["100.64.1.0/24"],
+  "persistent_keepalive_sec": 25
+}
+```
+
+`/api/v1/vpn/sync` でノードが未承認（`authorized = false`）の場合、ピア一覧は空配列 `[]` が返ります。`mesh` モードでは承認済みの他ノードがピアになり、`hub-spoke` モードでは [hub-spoke.md](hub-spoke.md) に記載した Hub/Spoke のピア計算ルールに従います。
+
+### 監査ログの主なイベント
+
+`audit_logs` には `event_type`、`actor_user_id`、`ip_address`、`detail`、`created_at` などが記録されます。主なイベント例:
+
+- `setup.init`、`login_success`、`login_failure`、`login_locked`、`logout`、`password_changed`
+- `session_revoked`、`oidc_identity_linked`、`oidc_user_provisioned`
+- `org_created`、`org_member_added`、`org_member_role_updated`、`org_member_removed`
+- `preauth_key_created`、`preauth_key_revoked`
+- `org_updated`（トポロジーモード変更を含む）
+- `vpn_node_registered`、`node_updated`、`node_deleted`
+- `oidc_provider_created`、`oidc_provider_updated`、`oidc_provider_deleted`
