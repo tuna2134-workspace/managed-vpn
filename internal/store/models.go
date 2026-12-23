@@ -91,26 +91,31 @@ type PreAuthKey struct {
 
 // Node is a WireGuard mesh node registered in an organization.
 type Node struct {
-	ID         string   `json:"id"`
-	OrgID      string   `json:"org_id"`
-	UserID     string   `json:"user_id,omitempty"`
-	Name       string   `json:"name"`
-	Hostname   string   `json:"hostname"`
-	PublicKey  string   `json:"public_key"`
-	TokenHash  string   `json:"-"`
-	MeshIP     string   `json:"mesh_ip"`
-	Endpoint   string   `json:"endpoint"`
-	ListenPort int      `json:"listen_port"`
-	AllowedIPs []string `json:"allowed_ips"`
-	Tags       []string `json:"tags"`
-	IsHub      bool     `json:"is_hub"`
-	HubNodeID  string   `json:"hub_node_id"`
-	Authorized bool     `json:"authorized"`
-	Ephemeral  bool     `json:"ephemeral"`
-	LastSeenAt int64    `json:"last_seen_at"`
-	RxBytes    int64    `json:"rx_bytes"`
-	TxBytes    int64    `json:"tx_bytes"`
-	CreatedAt  int64    `json:"created_at"`
+	ID             string           `json:"id"`
+	OrgID          string           `json:"org_id"`
+	UserID         string           `json:"user_id,omitempty"`
+	Name           string           `json:"name"`
+	Hostname       string           `json:"hostname"`
+	PublicKey      string           `json:"public_key"`
+	TokenHash      string           `json:"-"`
+	MeshIP         string           `json:"mesh_ip"`
+	Endpoint       string           `json:"endpoint"`
+	ListenPort     int              `json:"listen_port"`
+	AllowedIPs     []string         `json:"allowed_ips"`
+	Tags           []string         `json:"tags"`
+	IsHub          bool             `json:"is_hub"`
+	HubNodeID      string           `json:"hub_node_id"`
+	LocalEndpoints []string         `json:"local_endpoints"`
+	RelayPort      int              `json:"relay_port"`
+	HubLatencies   map[string]int64 `json:"hub_latencies"`
+	ConnectionMode string           `json:"connection_mode"`
+	RelayHubID     string           `json:"relay_hub_id"`
+	Authorized     bool             `json:"authorized"`
+	Ephemeral      bool             `json:"ephemeral"`
+	LastSeenAt     int64            `json:"last_seen_at"`
+	RxBytes        int64            `json:"rx_bytes"`
+	TxBytes        int64            `json:"tx_bytes"`
+	CreatedAt      int64            `json:"created_at"`
 }
 
 // AuditLog is a security-relevant event.

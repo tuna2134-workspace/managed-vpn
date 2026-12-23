@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,10 +18,26 @@ import (
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  vpnclient up --server <url> --auth-key <key> [--iface wg0] [--port 51820] [--endpoint host:port] [--state-dir /var/lib/managed-vpn] [--sync-interval 5s]
+  vpnclient up --server <url> --auth-key <key> [--iface wg0] [--port 51820] [--relay-port 51821] [--endpoint host:port] [--stun host:port] [--direct-timeout 15s] [--state-dir /var/lib/managed-vpn] [--sync-interval 5s]
   vpnclient down [--iface wg0]
   vpnclient status [--iface wg0] [--state-dir /var/lib/managed-vpn]
 `)
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(value string) error {
+	for _, part := range strings.Split(value, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			*s = append(*s, part)
+		}
+	}
+	return nil
 }
 
 func main() {
@@ -53,21 +70,27 @@ func main() {
 func runUp(args []string) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	var (
-		serverURL    string
-		authKey      string
-		hostname     string
-		iface        string
-		port         int
-		endpoint     string
-		stateDir     string
-		syncInterval time.Duration
+		serverURL     string
+		authKey       string
+		hostname      string
+		iface         string
+		port          int
+		relayPort     int
+		endpoint      string
+		stunServers   stringSliceFlag
+		directTimeout time.Duration
+		stateDir      string
+		syncInterval  time.Duration
 	)
 	fs.StringVar(&serverURL, "server", "", "control plane base URL")
 	fs.StringVar(&authKey, "auth-key", "", "pre-auth key for node registration")
 	fs.StringVar(&hostname, "hostname", "", "node hostname (defaults to system hostname)")
 	fs.StringVar(&iface, "iface", vpn.DefaultInterface, "WireGuard interface name")
 	fs.IntVar(&port, "port", vpn.DefaultListenPort, "WireGuard listen port")
+	fs.IntVar(&relayPort, "relay-port", 0, "UDP port for Hub probe/relay server (defaults to listen port + 1)")
 	fs.StringVar(&endpoint, "endpoint", "", "advertised endpoint host:port")
+	fs.Var(&stunServers, "stun", "STUN/Probe server host:port (comma-separated or repeated)")
+	fs.DurationVar(&directTimeout, "direct-timeout", vpn.DefaultDirectTimeout, "direct handshake timeout before relay fallback")
 	fs.StringVar(&stateDir, "state-dir", vpn.DefaultStateDir, "state directory")
 	fs.DurationVar(&syncInterval, "sync-interval", vpn.DefaultSyncInterval, "control plane sync interval")
 	if err := fs.Parse(args); err != nil {
@@ -79,17 +102,23 @@ func runUp(args []string) error {
 	if authKey == "" {
 		return fmt.Errorf("--auth-key is required")
 	}
+	if relayPort <= 0 {
+		relayPort = port + 1
+	}
 
 	cfg := vpn.DaemonConfig{
-		ServerURL:    serverURL,
-		AuthKey:      authKey,
-		Hostname:     hostname,
-		Interface:    iface,
-		ListenPort:   port,
-		Endpoint:     endpoint,
-		StateDir:     stateDir,
-		SyncInterval: syncInterval,
-		MTU:          vpn.DefaultMTU,
+		ServerURL:     serverURL,
+		AuthKey:       authKey,
+		Hostname:      hostname,
+		Interface:     iface,
+		ListenPort:    port,
+		RelayPort:     relayPort,
+		Endpoint:      endpoint,
+		STUNServers:   []string(stunServers),
+		DirectTimeout: directTimeout,
+		StateDir:      stateDir,
+		SyncInterval:  syncInterval,
+		MTU:           vpn.DefaultMTU,
 	}
 	daemon := vpn.NewDaemon(
 		cfg,

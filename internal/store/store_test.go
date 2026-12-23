@@ -1099,6 +1099,291 @@ func TestSchemaV2HubSpokeColumns(t *testing.T) {
 	}
 }
 
+func TestSchemaV3NATTraversalColumns(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	hasColumn := func(table, column string) bool {
+		t.Helper()
+		rows, err := s.DB().QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+		if err != nil {
+			t.Fatalf("PRAGMA table_info(%s): %v", table, err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt any
+			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+				t.Fatalf("scan table_info: %v", err)
+			}
+			if name == column {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, column := range []string{
+		"local_endpoints", "relay_port", "hub_latencies", "connection_mode", "relay_hub_id",
+	} {
+		if !hasColumn("nodes", column) {
+			t.Errorf("nodes missing %s column", column)
+		}
+	}
+
+	org := mustOrg(t, s, "NAT Org", "nat-org", "")
+	n := mustNode(t, s, org.ID, "nat-node")
+	if n.LocalEndpoints == nil || len(n.LocalEndpoints) != 0 {
+		t.Errorf("new node local_endpoints = %#v, want empty non-nil slice", n.LocalEndpoints)
+	}
+	if n.RelayPort != 0 {
+		t.Errorf("new node relay_port = %d, want 0", n.RelayPort)
+	}
+	if n.HubLatencies == nil || len(n.HubLatencies) != 0 {
+		t.Errorf("new node hub_latencies = %#v, want empty non-nil map", n.HubLatencies)
+	}
+	if n.ConnectionMode != "direct" {
+		t.Errorf("new node connection_mode = %q, want direct", n.ConnectionMode)
+	}
+	if n.RelayHubID != "" {
+		t.Errorf("new node relay_hub_id = %q, want empty", n.RelayHubID)
+	}
+
+	registered, err := s.RegisterNode(ctx, &Node{
+		OrgID:          org.ID,
+		Name:           "nat-registered",
+		Hostname:       "nat-registered.example.com",
+		PublicKey:      "pub-nat-registered",
+		TokenHash:      "tok-nat-registered",
+		LocalEndpoints: []string{"192.168.1.10:51820", "10.0.0.10:51820"},
+		RelayPort:      51821,
+		HubLatencies:   map[string]int64{"hub-a": 12},
+		ConnectionMode: "relayed",
+		RelayHubID:     "hub-a",
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode with NAT fields: %v", err)
+	}
+	loaded, err := s.GetNodeByID(ctx, registered.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID: %v", err)
+	}
+	if len(loaded.LocalEndpoints) != 2 || loaded.LocalEndpoints[0] != "192.168.1.10:51820" {
+		t.Errorf("loaded local_endpoints = %#v", loaded.LocalEndpoints)
+	}
+	if loaded.RelayPort != 51821 || loaded.ConnectionMode != "relayed" || loaded.RelayHubID != "hub-a" {
+		t.Errorf("loaded NAT fields = relay_port %d mode %q hub %q", loaded.RelayPort, loaded.ConnectionMode, loaded.RelayHubID)
+	}
+	if loaded.HubLatencies["hub-a"] != 12 {
+		t.Errorf("loaded hub_latencies = %#v, want hub-a=12", loaded.HubLatencies)
+	}
+
+	if err := s.UpdateNodeSyncFull(ctx, n.ID, NodeSyncUpdate{
+		Endpoint:       "203.0.113.5:51820",
+		ListenPort:     51820,
+		LocalEndpoints: []string{"192.168.1.5:51820"},
+		RelayPort:      51822,
+		HubLatencies:   map[string]int64{"hub-a": 8, "hub-b": 45},
+		ConnectionMode: "relayed",
+		RelayHubID:     "hub-a",
+		RxBytes:        123,
+		TxBytes:        456,
+	}); err != nil {
+		t.Fatalf("UpdateNodeSyncFull: %v", err)
+	}
+	synced, err := s.GetNodeByID(ctx, n.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID after sync: %v", err)
+	}
+	if synced.Endpoint != "203.0.113.5:51820" || synced.ListenPort != 51820 ||
+		synced.RelayPort != 51822 || synced.ConnectionMode != "relayed" ||
+		synced.RelayHubID != "hub-a" || synced.RxBytes != 123 || synced.TxBytes != 456 ||
+		synced.LastSeenAt == 0 {
+		t.Errorf("sync fields not persisted: %+v", synced)
+	}
+	if len(synced.LocalEndpoints) != 1 || synced.LocalEndpoints[0] != "192.168.1.5:51820" {
+		t.Errorf("synced local_endpoints = %#v", synced.LocalEndpoints)
+	}
+	if synced.HubLatencies["hub-a"] != 8 || synced.HubLatencies["hub-b"] != 45 {
+		t.Errorf("synced hub_latencies = %#v", synced.HubLatencies)
+	}
+}
+
+func TestListOrgHubs(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	org1 := mustOrg(t, s, "Org Hubs 1", "org-hubs-1", "")
+	org2 := mustOrg(t, s, "Org Hubs 2", "org-hubs-2", "")
+
+	hub1 := mustNode(t, s, org1.ID, "hub1")
+	hub2 := mustNode(t, s, org1.ID, "hub2")
+	nonHub := mustNode(t, s, org1.ID, "nonhub")
+	unauthHub := mustNode(t, s, org1.ID, "unauthhub")
+	otherHub := mustNode(t, s, org2.ID, "otherhub")
+
+	if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = 100 WHERE id = ?`, hub1.ID); err != nil {
+		t.Fatalf("set hub1 created_at: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = 50 WHERE id = ?`, hub2.ID); err != nil {
+		t.Fatalf("set hub2 created_at: %v", err)
+	}
+
+	promote := func(n *Node, authorized bool) {
+		t.Helper()
+		reloaded, err := s.GetNodeByID(ctx, n.ID)
+		if err != nil {
+			t.Fatalf("GetNodeByID(%s): %v", n.Name, err)
+		}
+		reloaded.IsHub = true
+		reloaded.Authorized = authorized
+		if err := s.UpdateNode(ctx, reloaded); err != nil {
+			t.Fatalf("UpdateNode(%s): %v", n.Name, err)
+		}
+	}
+	promote(hub1, true)
+	promote(hub2, true)
+	promote(unauthHub, false)
+	promote(otherHub, true)
+	_ = nonHub
+
+	hubs, err := s.ListOrgHubs(ctx, org1.ID, "")
+	if err != nil {
+		t.Fatalf("ListOrgHubs: %v", err)
+	}
+	if len(hubs) != 2 || hubs[0].ID != hub2.ID || hubs[1].ID != hub1.ID {
+		t.Fatalf("ListOrgHubs = %+v, want [hub2,hub1] ordered by created_at,id", hubs)
+	}
+
+	excluded, err := s.ListOrgHubs(ctx, org1.ID, hub1.ID)
+	if err != nil {
+		t.Fatalf("ListOrgHubs exclude: %v", err)
+	}
+	if len(excluded) != 1 || excluded[0].ID != hub2.ID {
+		t.Fatalf("ListOrgHubs exclude hub1 = %+v, want [hub2]", excluded)
+	}
+
+	otherHubs, err := s.ListOrgHubs(ctx, org2.ID, "")
+	if err != nil {
+		t.Fatalf("ListOrgHubs org2: %v", err)
+	}
+	if len(otherHubs) != 1 || otherHubs[0].ID != otherHub.ID {
+		t.Fatalf("ListOrgHubs org2 = %+v, want [otherHub]", otherHubs)
+	}
+
+	empty, err := s.ListOrgHubs(ctx, org2.ID, otherHub.ID)
+	if err != nil {
+		t.Fatalf("ListOrgHubs empty: %v", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Errorf("ListOrgHubs empty = %#v, want empty non-nil slice", empty)
+	}
+}
+
+func TestHubSpokeLatencySortedPrimaryHub(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	org := mustOrg(t, s, "Latency Org", "latency-org", "")
+	if _, err := s.UpdateOrg(ctx, org.ID, org.Name, "hub-spoke"); err != nil {
+		t.Fatalf("UpdateOrg hub-spoke: %v", err)
+	}
+
+	hub1 := mustNode(t, s, org.ID, "lat-hub1")
+	hub2 := mustNode(t, s, org.ID, "lat-hub2")
+	hub3 := mustNode(t, s, org.ID, "lat-hub3")
+	spoke := mustNode(t, s, org.ID, "lat-spoke")
+
+	if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = 100 WHERE id = ?`, hub1.ID); err != nil {
+		t.Fatalf("set hub1 created_at: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = 200 WHERE id = ?`, hub2.ID); err != nil {
+		t.Fatalf("set hub2 created_at: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = 300 WHERE id = ?`, hub3.ID); err != nil {
+		t.Fatalf("set hub3 created_at: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = 400 WHERE id = ?`, spoke.ID); err != nil {
+		t.Fatalf("set spoke created_at: %v", err)
+	}
+
+	for _, hub := range []*Node{hub1, hub2, hub3} {
+		n, err := s.GetNodeByID(ctx, hub.ID)
+		if err != nil {
+			t.Fatalf("GetNodeByID(%s): %v", hub.Name, err)
+		}
+		n.IsHub = true
+		if err := s.UpdateNode(ctx, n); err != nil {
+			t.Fatalf("UpdateNode(%s): %v", hub.Name, err)
+		}
+	}
+
+	contains := func(values []string, want string) bool {
+		for _, v := range values {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// hub2 has the lowest measured latency (8ms) and must become primary even
+	// though hub1 was created earlier (100 vs 200). hub3 is unmeasured and must
+	// sort after measured hubs.
+	if err := s.UpdateNodeSyncFull(ctx, spoke.ID, NodeSyncUpdate{
+		Endpoint:       "198.51.100.9:51820",
+		ListenPort:     51820,
+		LocalEndpoints: []string{"192.168.1.9:51820"},
+		RelayPort:      51821,
+		HubLatencies:   map[string]int64{hub1.ID: 45, hub2.ID: 8},
+		ConnectionMode: "relayed",
+		RelayHubID:     hub2.ID,
+	}); err != nil {
+		t.Fatalf("UpdateNodeSyncFull: %v", err)
+	}
+	peers, err := s.ListActivePeersForNode(ctx, spoke.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode: %v", err)
+	}
+	if len(peers) != 3 {
+		t.Fatalf("peers = %+v, want 3 hubs", peers)
+	}
+	if peers[0].ID != hub2.ID || peers[1].ID != hub1.ID || peers[2].ID != hub3.ID {
+		t.Fatalf("peer order = [%s,%s,%s], want [hub2,hub1,hub3]",
+			peers[0].ID, peers[1].ID, peers[2].ID)
+	}
+	if !contains(peers[0].AllowedIPs, org.CIDR) {
+		t.Errorf("latency-selected primary hub2 AllowedIPs missing org CIDR %q: %v", org.CIDR, peers[0].AllowedIPs)
+	}
+	if contains(peers[1].AllowedIPs, org.CIDR) {
+		t.Errorf("secondary hub1 must not receive org CIDR: %v", peers[1].AllowedIPs)
+	}
+	if contains(peers[2].AllowedIPs, org.CIDR) {
+		t.Errorf("unmeasured hub3 must not receive org CIDR: %v", peers[2].AllowedIPs)
+	}
+
+	// Equal measured latencies tie-break by original created_at, id order.
+	if err := s.UpdateNodeSyncFull(ctx, spoke.ID, NodeSyncUpdate{
+		Endpoint:       "198.51.100.9:51820",
+		ListenPort:     51820,
+		HubLatencies:   map[string]int64{hub1.ID: 10, hub2.ID: 10},
+		ConnectionMode: "relayed",
+		RelayHubID:     hub1.ID,
+	}); err != nil {
+		t.Fatalf("UpdateNodeSyncFull tie: %v", err)
+	}
+	peers, err = s.ListActivePeersForNode(ctx, spoke.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode tie: %v", err)
+	}
+	if len(peers) != 3 || peers[0].ID != hub1.ID || peers[1].ID != hub2.ID || peers[2].ID != hub3.ID {
+		t.Fatalf("tie peer order = %+v, want [hub1,hub2,hub3]", peers)
+	}
+	if !contains(peers[0].AllowedIPs, org.CIDR) {
+		t.Errorf("tie primary hub1 AllowedIPs missing org CIDR %q: %v", org.CIDR, peers[0].AllowedIPs)
+	}
+}
+
 func TestUpdateOrgTopologyMode(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

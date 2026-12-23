@@ -3,10 +3,13 @@ package vpn
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -103,12 +106,13 @@ type wgApply struct {
 }
 
 type mockWG struct {
-	mu         sync.Mutex
-	applies    []wgApply
-	closed     int
-	rxBytes    int64
-	txBytes    int64
-	statsCalls int
+	mu             sync.Mutex
+	applies        []wgApply
+	closed         int
+	rxBytes        int64
+	txBytes        int64
+	statsCalls     int
+	peerHandshakes map[string]time.Time
 }
 
 func (m *mockWG) ConfigureDevice(iface string, privateKey wgtypes.Key, listenPort int, peers []PeerConfig) error {
@@ -128,6 +132,16 @@ func (m *mockWG) DeviceStats(iface string) (int64, int64, error) {
 	defer m.mu.Unlock()
 	m.statsCalls++
 	return m.rxBytes, m.txBytes, nil
+}
+
+func (m *mockWG) PeerHandshakes(iface string) (map[string]time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]time.Time, len(m.peerHandshakes))
+	for k, v := range m.peerHandshakes {
+		out[k] = v
+	}
+	return out, nil
 }
 
 func (m *mockWG) Close() error {
@@ -739,5 +753,421 @@ func TestDaemonReusesSavedStateWithoutRegistering(t *testing.T) {
 	_, closed, _ := wg.snapshot()
 	if closed != 1 {
 		t.Fatalf("WG.Close calls = %d, want 1", closed)
+	}
+}
+
+func TestProbeAndReflexiveDiscovery(t *testing.T) {
+	srv, err := NewRelayServerOnAddr("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewRelayServerOnAddr: %v", err)
+	}
+	defer srv.Close()
+	target := fmt.Sprintf("127.0.0.1:%d", srv.Port())
+
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	observed, rtt, err := ProbeEndpoint(ctx, conn, target)
+	if err != nil {
+		t.Fatalf("ProbeEndpoint: %v", err)
+	}
+	if rtt <= 0 {
+		t.Fatalf("RTT = %v, want > 0", rtt)
+	}
+	host, portStr, err := net.SplitHostPort(observed)
+	if err != nil {
+		t.Fatalf("split observed %q: %v", observed, err)
+	}
+	localPort := conn.LocalAddr().(*net.UDPAddr).Port
+	if host != "127.0.0.1" || portStr != fmt.Sprintf("%d", localPort) {
+		t.Fatalf("observed = %q, want 127.0.0.1:%d", observed, localPort)
+	}
+
+	// Pick an ephemeral port, then verify DiscoverReflexiveEndpoint binds it
+	// and releases it immediately upon return.
+	tmp, err := net.ListenPacket("udp4", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probePort := tmp.LocalAddr().(*net.UDPAddr).Port
+	_ = tmp.Close()
+
+	discCtx, discCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer discCancel()
+	discovered, err := DiscoverReflexiveEndpoint(discCtx, probePort, []string{target})
+	if err != nil {
+		t.Fatalf("DiscoverReflexiveEndpoint: %v", err)
+	}
+	_, discPortStr, err := net.SplitHostPort(discovered)
+	if err != nil {
+		t.Fatalf("split discovered %q: %v", discovered, err)
+	}
+	if discPortStr != fmt.Sprintf("%d", probePort) {
+		t.Fatalf("discovered = %q, want port %d", discovered, probePort)
+	}
+	rebind, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", probePort))
+	if err != nil {
+		t.Fatalf("discovery socket was not closed: %v", err)
+	}
+	_ = rebind.Close()
+
+	// A busy requested port falls back to an ephemeral port.
+	busy, err := net.ListenPacket("udp4", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	busyPort := busy.LocalAddr().(*net.UDPAddr).Port
+	fallbackCtx, fallbackCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer fallbackCancel()
+	fallbackObserved, err := DiscoverReflexiveEndpoint(fallbackCtx, busyPort, []string{target})
+	if err != nil {
+		t.Fatalf("DiscoverReflexiveEndpoint busy fallback: %v", err)
+	}
+	_, fallbackPortStr, err := net.SplitHostPort(fallbackObserved)
+	if err != nil {
+		t.Fatalf("split fallback observed %q: %v", fallbackObserved, err)
+	}
+	if fallbackPortStr == fmt.Sprintf("%d", busyPort) {
+		t.Fatalf("busy port was not bypassed: %q", fallbackObserved)
+	}
+}
+
+func TestMeasureAndSelectNearestHub(t *testing.T) {
+	fastSrv, err := NewRelayServerOnAddr("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fastSrv.Close()
+	slowSrv, err := NewRelayServerOnAddr("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowSrv.Close()
+	slowSrv.SetProbeDelay(40 * time.Millisecond)
+
+	slowHub := HubInfo{
+		NodeID:    "hub-slow",
+		Name:      "slow",
+		Endpoint:  "127.0.0.1:51820",
+		RelayPort: slowSrv.Port(),
+	}
+	fastHub := HubInfo{
+		NodeID:    "hub-fast",
+		Name:      "fast",
+		Endpoint:  "127.0.0.1:51820",
+		RelayPort: fastSrv.Port(),
+	}
+	hubs := []HubInfo{slowHub, fastHub}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	latencies := MeasureHubLatencies(ctx, hubs)
+	if len(latencies) != 2 {
+		t.Fatalf("latencies = %v, want both hubs measured", latencies)
+	}
+	if latencies[fastHub.NodeID] < 1 || latencies[slowHub.NodeID] < 1 {
+		t.Fatalf("latencies must be >= 1ms: %v", latencies)
+	}
+	if latencies[slowHub.NodeID] <= latencies[fastHub.NodeID] {
+		t.Fatalf("slow latency %d should exceed fast latency %d", latencies[slowHub.NodeID], latencies[fastHub.NodeID])
+	}
+
+	nearest := SelectNearestHub(hubs, latencies)
+	if nearest == nil || nearest.NodeID != fastHub.NodeID {
+		t.Fatalf("nearest = %+v, want %s", nearest, fastHub.NodeID)
+	}
+
+	// Fallback to the first hub with RelayPort > 0 when no latency is known.
+	fallback := SelectNearestHub([]HubInfo{
+		{NodeID: "no-relay", RelayPort: 0},
+		slowHub,
+		fastHub,
+	}, nil)
+	if fallback == nil || fallback.NodeID != slowHub.NodeID {
+		t.Fatalf("fallback = %+v, want %s", fallback, slowHub.NodeID)
+	}
+	if got := SelectNearestHub([]HubInfo{{NodeID: "no-relay"}}, nil); got != nil {
+		t.Fatalf("SelectNearestHub without relay hub = %+v, want nil", got)
+	}
+}
+
+func TestRelayServerAndClientEndToEnd(t *testing.T) {
+	srv, err := NewRelayServerOnAddr("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	hubAddr := fmt.Sprintf("127.0.0.1:%d", srv.Port())
+
+	keyA, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubA := keyA.PublicKey()
+	pubB := keyB.PublicKey()
+
+	wgSockA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wgSockA.Close()
+	wgSockB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wgSockB.Close()
+	listenPortA := wgSockA.LocalAddr().(*net.UDPAddr).Port
+	listenPortB := wgSockB.LocalAddr().(*net.UDPAddr).Port
+
+	clientA, err := NewRelayClient(hubAddr, pubA, listenPortA)
+	if err != nil {
+		t.Fatalf("NewRelayClient A: %v", err)
+	}
+	defer clientA.Close()
+	clientB, err := NewRelayClient(hubAddr, pubB, listenPortB)
+	if err != nil {
+		t.Fatalf("NewRelayClient B: %v", err)
+	}
+	defer clientB.Close()
+
+	proxyAForB, err := clientA.EnsurePeerProxy(pubB)
+	if err != nil {
+		t.Fatalf("EnsurePeerProxy A->B: %v", err)
+	}
+	proxyBForA, err := clientB.EnsurePeerProxy(pubA)
+	if err != nil {
+		t.Fatalf("EnsurePeerProxy B->A: %v", err)
+	}
+	proxyAddrAForB, err := net.ResolveUDPAddr("udp", proxyAForB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyAddrBForA, err := net.ResolveUDPAddr("udp", proxyBForA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payloadAB := []byte("wireguard-encrypted-a-to-b")
+	if _, err := wgSockA.WriteToUDP(payloadAB, proxyAddrAForB); err != nil {
+		t.Fatalf("send A->proxy: %v", err)
+	}
+	_ = wgSockB.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	n, from, err := wgSockB.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read B: %v", err)
+	}
+	if string(buf[:n]) != string(payloadAB) {
+		t.Fatalf("B received %q, want %q", buf[:n], payloadAB)
+	}
+	if from.String() != proxyBForA {
+		t.Fatalf("B packet source = %s, want proxy %s", from, proxyBForA)
+	}
+
+	payloadBA := []byte("wireguard-encrypted-b-to-a")
+	if _, err := wgSockB.WriteToUDP(payloadBA, proxyAddrBForA); err != nil {
+		t.Fatalf("send B->proxy: %v", err)
+	}
+	_ = wgSockA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, from, err = wgSockA.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read A: %v", err)
+	}
+	if string(buf[:n]) != string(payloadBA) {
+		t.Fatalf("A received %q, want %q", buf[:n], payloadBA)
+	}
+	if from.String() != proxyAForB {
+		t.Fatalf("A packet source = %s, want proxy %s", from, proxyAForB)
+	}
+
+	// Spoofed and malformed relay packets must be ignored safely.
+	raw, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srv.Port()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	spoof := encodeRelayForward([MVPNPubKeyLen]byte(pubB), []byte("spoofed"))
+	if _, err := raw.Write(spoof); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Write([]byte("MVPN\x04short")); err != nil {
+		t.Fatal(err)
+	}
+	_ = wgSockB.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if n, _, rerr := wgSockB.ReadFromUDP(buf); rerr == nil {
+		t.Fatalf("spoofed relay packet reached B: %q", buf[:n])
+	}
+}
+
+func TestHolePuncherFallbackToNearestHubRelay(t *testing.T) {
+	srv, err := NewRelayServerOnAddr("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ownKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubStr := peerKey.PublicKey().String()
+	hub := &HubInfo{
+		NodeID:    "hub-nearest",
+		Name:      "nearest",
+		PublicKey: ownKey.PublicKey().String(),
+		Endpoint:  "127.0.0.1:51820",
+		RelayPort: srv.Port(),
+	}
+	hubAddr := fmt.Sprintf("127.0.0.1:%d", srv.Port())
+	relayClient, err := NewRelayClient(hubAddr, ownKey.PublicKey(), 51820)
+	if err != nil {
+		t.Fatalf("NewRelayClient: %v", err)
+	}
+	defer relayClient.Close()
+
+	var (
+		triggerMu sync.Mutex
+		triggers  []string
+	)
+	hp := &HolePuncher{
+		ListenPort:          51820,
+		DirectTimeout:       10 * time.Second,
+		RetryDirectInterval: 60 * time.Second,
+		HandshakeMaxAge:     3 * time.Minute,
+		TriggerFn: func(meshIP string, port int) {
+			triggerMu.Lock()
+			triggers = append(triggers, fmt.Sprintf("%s:%d", meshIP, port))
+			triggerMu.Unlock()
+		},
+	}
+	triggerCount := func() int {
+		triggerMu.Lock()
+		defer triggerMu.Unlock()
+		return len(triggers)
+	}
+	lastTrigger := func() string {
+		triggerMu.Lock()
+		defer triggerMu.Unlock()
+		if len(triggers) == 0 {
+			return ""
+		}
+		return triggers[len(triggers)-1]
+	}
+
+	peer := PeerConfig{
+		NodeID:         "peer-1",
+		PublicKey:      pubStr,
+		MeshIP:         "100.64.1.10",
+		Endpoint:       "203.0.113.10:51820",
+		LocalEndpoints: []string{"192.168.1.10:51820"},
+	}
+	reconcile := func(now time.Time, handshakes map[string]time.Time) (PeerConfig, bool) {
+		t.Helper()
+		eff, anyRelayed := hp.ReconcilePeers([]PeerConfig{peer}, handshakes, hub, relayClient, now)
+		if len(eff) != 1 {
+			t.Fatalf("effective peers = %d, want 1", len(eff))
+		}
+		return eff[0], anyRelayed
+	}
+
+	t0 := time.Now()
+	ep, relayed := reconcile(t0, nil)
+	if relayed {
+		t.Fatal("initial peer should not be relayed")
+	}
+	if ep.Endpoint != "192.168.1.10:51820" {
+		t.Fatalf("first candidate endpoint = %q, want LAN endpoint", ep.Endpoint)
+	}
+	if triggerCount() != 1 || lastTrigger() != "100.64.1.10:51820" {
+		t.Fatalf("initial triggers = %d (%q)", triggerCount(), lastTrigger())
+	}
+
+	ep, relayed = reconcile(t0.Add(time.Second), nil)
+	if relayed || ep.Endpoint != "203.0.113.10:51820" {
+		t.Fatalf("second candidate = %q relayed=%v, want reflexive endpoint", ep.Endpoint, relayed)
+	}
+	if triggerCount() != 2 {
+		t.Fatalf("trigger count = %d, want 2", triggerCount())
+	}
+
+	fallbackNow := t0.Add(10 * time.Second)
+	ep, relayed = reconcile(fallbackNow, nil)
+	if !relayed {
+		t.Fatal("peer should fall back to relay after DirectTimeout")
+	}
+	if !strings.HasPrefix(ep.Endpoint, "127.0.0.1:") {
+		t.Fatalf("relayed endpoint = %q, want local proxy", ep.Endpoint)
+	}
+	if triggerCount() != 2 {
+		t.Fatalf("trigger count after fallback = %d, want 2", triggerCount())
+	}
+	expectedProxy, err := relayClient.EnsurePeerProxy(peerKey.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ep.Endpoint != expectedProxy {
+		t.Fatalf("relayed endpoint = %q, want %q", ep.Endpoint, expectedProxy)
+	}
+
+	ep, relayed = reconcile(fallbackNow.Add(time.Second), nil)
+	if !relayed || ep.Endpoint != expectedProxy {
+		t.Fatalf("relayed state did not persist: ep=%q relayed=%v", ep.Endpoint, relayed)
+	}
+
+	// A fresh WireGuard handshake established through the Hub relay must keep
+	// the peer in relayed mode rather than tearing down the relay endpoint.
+	relayedHSNow := fallbackNow.Add(2 * time.Second)
+	ep, relayed = reconcile(relayedHSNow, map[string]time.Time{pubStr: relayedHSNow})
+	if !relayed || ep.Endpoint != expectedProxy {
+		t.Fatalf("relayed peer with fresh relayed handshake dropped relay: ep=%q relayed=%v", ep.Endpoint, relayed)
+	}
+
+	// After RetryDirectInterval the peer attempts direct hole punching again.
+	retryNow := fallbackNow.Add(60 * time.Second)
+	ep, relayed = reconcile(retryNow, nil)
+	if relayed {
+		t.Fatal("peer should leave relay for direct retry")
+	}
+	if ep.Endpoint != "192.168.1.10:51820" {
+		t.Fatalf("direct retry endpoint = %q, want LAN candidate", ep.Endpoint)
+	}
+	if triggerCount() != 3 {
+		t.Fatalf("trigger count after retry = %d, want 3", triggerCount())
+	}
+
+	// A fresh handshake keeps the peer direct across subsequent reconciles.
+	hsNow := retryNow.Add(500 * time.Millisecond)
+	handshakes := map[string]time.Time{pubStr: hsNow}
+	ep, relayed = reconcile(hsNow, handshakes)
+	if relayed {
+		t.Fatal("peer with fresh handshake must remain direct")
+	}
+	directEndpoint := ep.Endpoint
+	if directEndpoint != "192.168.1.10:51820" {
+		t.Fatalf("direct endpoint = %q, want tried candidate", directEndpoint)
+	}
+	if triggerCount() != 3 {
+		t.Fatalf("trigger count with fresh handshake = %d, want 3", triggerCount())
+	}
+	ep, relayed = reconcile(hsNow.Add(time.Second), handshakes)
+	if relayed || ep.Endpoint != directEndpoint {
+		t.Fatalf("peer did not stay direct: ep=%q relayed=%v", ep.Endpoint, relayed)
+	}
+	if triggerCount() != 3 {
+		t.Fatalf("trigger count after handshake = %d, want 3", triggerCount())
 	}
 }

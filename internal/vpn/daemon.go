@@ -19,19 +19,25 @@ const (
 	DefaultMTU          = 1420
 	DefaultSyncInterval = 5 * time.Second
 	DefaultStateDir     = "/var/lib/managed-vpn"
+
+	hubLatencyProbeInterval = 30 * time.Second
+	hubLatencyProbeTimeout  = 5 * time.Second
 )
 
 // DaemonConfig configures a VPN node daemon.
 type DaemonConfig struct {
-	ServerURL    string
-	AuthKey      string
-	Hostname     string
-	Interface    string
-	ListenPort   int
-	Endpoint     string
-	StateDir     string
-	SyncInterval time.Duration
-	MTU          int
+	ServerURL     string
+	AuthKey       string
+	Hostname      string
+	Interface     string
+	ListenPort    int
+	Endpoint      string
+	StateDir      string
+	SyncInterval  time.Duration
+	MTU           int
+	RelayPort     int
+	STUNServers   []string
+	DirectTimeout time.Duration
 }
 
 // Daemon reconciles the local WireGuard interface and routes with the control
@@ -52,6 +58,21 @@ type Daemon struct {
 	lastPeers         []PeerConfig
 	hasRoutes         bool
 	lastRoutes        []string
+
+	localEndpoints     []string
+	discoveredEndpoint string
+	stunServers        []string
+
+	hubLatencies    map[string]int64
+	lastHubProbe    time.Time
+	lastHubListKey  string
+	nearestHub      *HubInfo
+	relayServer     *RelayServer
+	relayClient     *RelayClient
+	relayClientAddr string
+	puncher         *HolePuncher
+	connectionMode  string
+	relayHubID      string
 }
 
 // NewDaemon creates a Daemon with the given dependencies and config.
@@ -72,6 +93,12 @@ func withDaemonDefaults(cfg DaemonConfig) DaemonConfig {
 	if cfg.ListenPort <= 0 {
 		cfg.ListenPort = DefaultListenPort
 	}
+	if cfg.RelayPort <= 0 {
+		cfg.RelayPort = cfg.ListenPort + 1
+	}
+	if cfg.DirectTimeout <= 0 {
+		cfg.DirectTimeout = DefaultDirectTimeout
+	}
 	if cfg.MTU <= 0 {
 		cfg.MTU = DefaultMTU
 	}
@@ -81,7 +108,55 @@ func withDaemonDefaults(cfg DaemonConfig) DaemonConfig {
 	if cfg.SyncInterval <= 0 {
 		cfg.SyncInterval = DefaultSyncInterval
 	}
+	if cfg.STUNServers != nil {
+		cfg.STUNServers = append([]string(nil), cfg.STUNServers...)
+	}
 	return cfg
+}
+
+func (d *Daemon) effectiveEndpoint() string {
+	if ep := strings.TrimSpace(d.Config.Endpoint); ep != "" {
+		return ep
+	}
+	return d.discoveredEndpoint
+}
+
+func (d *Daemon) discoverReflexiveEndpoint(ctx context.Context, servers []string) {
+	if strings.TrimSpace(d.Config.Endpoint) != "" || d.discoveredEndpoint != "" || len(servers) == 0 {
+		return
+	}
+	discCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ep, err := DiscoverReflexiveEndpoint(discCtx, d.Config.ListenPort, servers)
+	if err != nil {
+		d.logf("warning: reflexive endpoint discovery failed: %v", err)
+		return
+	}
+	d.discoveredEndpoint = ep
+	d.logf("discovered reflexive endpoint %s", ep)
+}
+
+func copyLatencies(in map[string]int64) map[string]int64 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func hubsFingerprint(hubs []HubInfo) string {
+	if len(hubs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(hubs))
+	for _, h := range hubs {
+		parts = append(parts, fmt.Sprintf("%s|%s|%s|%d", h.NodeID, h.PublicKey, h.Endpoint, h.RelayPort))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
 }
 
 func (d *Daemon) logf(format string, args ...any) {
@@ -130,6 +205,14 @@ func (d *Daemon) Start(ctx context.Context) error {
 		return fmt.Errorf("load or generate key: %w", err)
 	}
 	d.privateKey = key
+	d.localEndpoints = CollectLocalEndpoints(cfg.ListenPort)
+	d.stunServers = append([]string(nil), cfg.STUNServers...)
+	d.puncher = &HolePuncher{
+		ListenPort:    cfg.ListenPort,
+		DirectTimeout: cfg.DirectTimeout,
+	}
+	d.connectionMode = "direct"
+	d.discoverReflexiveEndpoint(ctx, d.stunServers)
 
 	state, err := LoadState(cfg.StateDir)
 	if err != nil {
@@ -151,11 +234,16 @@ func (d *Daemon) Start(ctx context.Context) error {
 			}
 		}
 		req := RegisterRequest{
-			AuthKey:    cfg.AuthKey,
-			PublicKey:  key.PublicKey().String(),
-			Hostname:   hostname,
-			ListenPort: cfg.ListenPort,
-			Endpoint:   cfg.Endpoint,
+			AuthKey:        cfg.AuthKey,
+			PublicKey:      key.PublicKey().String(),
+			Hostname:       hostname,
+			ListenPort:     cfg.ListenPort,
+			Endpoint:       d.effectiveEndpoint(),
+			LocalEndpoints: append([]string(nil), d.localEndpoints...),
+			RelayPort:      cfg.RelayPort,
+			HubLatencies:   copyLatencies(d.hubLatencies),
+			ConnectionMode: d.connectionMode,
+			RelayHubID:     d.relayHubID,
 		}
 		resp, rerr := d.Control.Register(ctx, req)
 		if rerr != nil {
@@ -163,6 +251,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 		}
 		if resp.NodeID == "" || resp.NodeToken == "" || resp.MeshIP == "" {
 			return fmt.Errorf("registration response missing node id, token, or mesh ip")
+		}
+		if len(cfg.STUNServers) == 0 && len(resp.STUNServers) > 0 {
+			d.stunServers = append([]string(nil), resp.STUNServers...)
+			d.discoverReflexiveEndpoint(ctx, d.stunServers)
 		}
 		state = &State{
 			NodeID:       resp.NodeID,
@@ -180,6 +272,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.ensureIPForwarding(resp.IsHub)
 	}
 	d.state = state
+	if d.state.IsHub {
+		d.connectionMode = "hub"
+	}
 
 	meshCIDR, err := hostCIDR(state.MeshIP)
 	if err != nil {
@@ -246,6 +341,9 @@ func (s peerSlice) copyFrom(in []PeerConfig) []PeerConfig {
 		out[i] = p
 		if p.AllowedIPs != nil {
 			out[i].AllowedIPs = append([]string(nil), p.AllowedIPs...)
+		}
+		if p.LocalEndpoints != nil {
+			out[i].LocalEndpoints = append([]string(nil), p.LocalEndpoints...)
 		}
 	}
 	return out
@@ -371,20 +469,101 @@ func (d *Daemon) applySnapshot(peers []PeerConfig, orgCIDR string, authorized bo
 	return nil
 }
 
+func (d *Daemon) reconcileRelayServer(isHub bool) error {
+	if isHub {
+		if d.relayServer != nil {
+			return nil
+		}
+		srv, err := NewRelayServer(d.Config.RelayPort)
+		if err != nil {
+			return fmt.Errorf("start hub relay server: %w", err)
+		}
+		d.relayServer = srv
+		d.logf("hub relay server listening on UDP :%d", d.Config.RelayPort)
+		return nil
+	}
+	if d.relayServer != nil {
+		err := d.relayServer.Close()
+		d.relayServer = nil
+		d.logf("hub relay server stopped")
+		if err != nil {
+			return fmt.Errorf("stop hub relay server: %w", err)
+		}
+	}
+	return nil
+}
+
+func (d *Daemon) reconcileRelayClient(nearest *HubInfo) error {
+	desired := ""
+	if nearest != nil {
+		if addr, err := HubRelayAddr(nearest); err == nil {
+			desired = addr
+		}
+	}
+	if desired == "" {
+		if d.relayClient != nil {
+			err := d.relayClient.Close()
+			d.relayClient = nil
+			d.relayClientAddr = ""
+			if err != nil {
+				return fmt.Errorf("close relay client: %w", err)
+			}
+		}
+		return nil
+	}
+	if d.relayClient == nil {
+		client, err := NewRelayClient(desired, d.privateKey.PublicKey(), d.Config.ListenPort)
+		if err != nil {
+			return fmt.Errorf("connect relay client to %s: %w", desired, err)
+		}
+		d.relayClient = client
+		d.relayClientAddr = desired
+		d.logf("relay client connected to hub %s at %s", nearest.NodeID, desired)
+		return nil
+	}
+	if desired != d.relayClientAddr {
+		if err := d.relayClient.SwitchHub(desired); err != nil {
+			return fmt.Errorf("switch relay client to %s: %w", desired, err)
+		}
+		d.relayClientAddr = desired
+		d.logf("relay client switched to hub %s at %s", nearest.NodeID, desired)
+	}
+	return nil
+}
+
 func (d *Daemon) syncOnce(ctx context.Context) error {
 	if d.state == nil {
 		return fmt.Errorf("no node state")
 	}
+	if d.puncher == nil {
+		d.puncher = &HolePuncher{
+			ListenPort:    d.Config.ListenPort,
+			DirectTimeout: d.Config.DirectTimeout,
+		}
+	}
+	if d.connectionMode == "" {
+		d.connectionMode = "direct"
+	}
+	relayPort := 0
+	if d.state.IsHub {
+		relayPort = d.Config.RelayPort
+	}
+
 	rx, tx, statsErr := d.WG.DeviceStats(d.Config.Interface)
 	if statsErr != nil {
 		rx, tx = 0, 0
 		d.logf("device stats failed: %v", statsErr)
 	}
 	resp, err := d.Control.Sync(ctx, d.state.NodeToken, SyncRequest{
-		Endpoint:   d.Config.Endpoint,
-		ListenPort: d.Config.ListenPort,
-		RxBytes:    rx,
-		TxBytes:    tx,
+		Endpoint:       d.effectiveEndpoint(),
+		ListenPort:     d.Config.ListenPort,
+		RxBytes:        rx,
+		TxBytes:        tx,
+		LocalEndpoints: append([]string(nil), d.localEndpoints...),
+		RelayPort:      relayPort,
+		HubLatencies:   copyLatencies(d.hubLatencies),
+		ConnectionMode: d.connectionMode,
+		RelayHubID:     d.relayHubID,
 	})
 	if err != nil {
 		return err
@@ -422,13 +601,80 @@ func (d *Daemon) syncOnce(ctx context.Context) error {
 
 	d.ensureIPForwarding(resp.IsHub)
 
-	if err := d.applySnapshot(resp.Peers, d.state.OrgCIDR, resp.Authorized); err != nil {
+	if len(d.Config.STUNServers) == 0 && len(resp.STUNServers) > 0 {
+		d.stunServers = append([]string(nil), resp.STUNServers...)
+	}
+
+	if err := d.reconcileRelayServer(resp.IsHub); err != nil {
+		d.logf("warning: %v", err)
+	}
+
+	now := time.Now()
+	hubKey := hubsFingerprint(resp.Hubs)
+	if len(resp.Hubs) == 0 {
+		d.hubLatencies = map[string]int64{}
+		d.lastHubListKey = ""
+		d.nearestHub = nil
+	} else if d.lastHubProbe.IsZero() || hubKey != d.lastHubListKey || now.Sub(d.lastHubProbe) >= hubLatencyProbeInterval {
+		probeCtx, cancel := context.WithTimeout(ctx, hubLatencyProbeTimeout)
+		latencies := MeasureHubLatencies(probeCtx, resp.Hubs)
+		cancel()
+		d.hubLatencies = latencies
+		d.lastHubProbe = now
+		d.lastHubListKey = hubKey
+	}
+	nearest := SelectNearestHub(resp.Hubs, d.hubLatencies)
+	d.nearestHub = nearest
+	if err := d.reconcileRelayClient(nearest); err != nil {
+		d.logf("warning: %v", err)
+	}
+
+	handshakes := map[string]time.Time{}
+	if d.WG != nil {
+		if hs, herr := d.WG.PeerHandshakes(d.Config.Interface); herr != nil {
+			d.logf("peer handshakes failed: %v", herr)
+		} else if hs != nil {
+			handshakes = hs
+		}
+	}
+
+	var peers []PeerConfig
+	if resp.Authorized {
+		peers = resp.Peers
+	}
+	effectivePeers, anyRelayed := d.puncher.ReconcilePeers(peers, handshakes, nearest, d.relayClient, now)
+
+	if err := d.applySnapshot(effectivePeers, d.state.OrgCIDR, resp.Authorized); err != nil {
 		return err
+	}
+
+	if resp.IsHub {
+		d.connectionMode = "hub"
+		d.relayHubID = ""
+	} else if anyRelayed && nearest != nil && d.relayClient != nil {
+		d.connectionMode = "relayed"
+		d.relayHubID = nearest.NodeID
+	} else {
+		d.connectionMode = "direct"
+		d.relayHubID = ""
 	}
 	return nil
 }
 
 func (d *Daemon) teardown() {
+	if d.relayClient != nil {
+		if err := d.relayClient.Close(); err != nil {
+			d.logf("close relay client: %v", err)
+		}
+		d.relayClient = nil
+		d.relayClientAddr = ""
+	}
+	if d.relayServer != nil {
+		if err := d.relayServer.Close(); err != nil {
+			d.logf("close relay server: %v", err)
+		}
+		d.relayServer = nil
+	}
 	if !d.configured {
 		return
 	}

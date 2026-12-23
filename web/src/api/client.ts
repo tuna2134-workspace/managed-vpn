@@ -102,6 +102,11 @@ export interface VPNNode {
   authorized: boolean;
   is_hub?: boolean;
   hub_node_id?: string;
+  local_endpoints?: string[];
+  relay_port?: number;
+  hub_latencies?: Record<string, number>;
+  connection_mode?: "direct" | "relayed" | "hub" | string;
+  relay_hub_id?: string;
   ephemeral?: boolean;
   last_seen_at: number;
   rx_bytes?: number;

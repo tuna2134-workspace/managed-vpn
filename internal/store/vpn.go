@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -132,17 +133,19 @@ func (s *Store) RevokePreAuthKey(ctx context.Context, keyID string) error {
 const nodeColumns = `id, org_id, COALESCE(user_id, ''), name, hostname, public_key,
 	token_hash, mesh_ip, endpoint, listen_port, allowed_ips, tags, is_hub,
 	COALESCE(hub_node_id, ''), authorized, ephemeral, last_seen_at, rx_bytes,
-	tx_bytes, created_at`
+	tx_bytes, created_at, local_endpoints, relay_port, hub_latencies,
+	connection_mode, relay_hub_id`
 
 func scanNode(sc rowScanner) (*Node, error) {
 	var n Node
 	var isHub, authorized, ephemeral int
-	var allowedRaw, tagsRaw string
+	var allowedRaw, tagsRaw, localEndpointsRaw, hubLatenciesRaw string
 	if err := sc.Scan(
 		&n.ID, &n.OrgID, &n.UserID, &n.Name, &n.Hostname, &n.PublicKey,
 		&n.TokenHash, &n.MeshIP, &n.Endpoint, &n.ListenPort, &allowedRaw, &tagsRaw,
 		&isHub, &n.HubNodeID, &authorized, &ephemeral, &n.LastSeenAt, &n.RxBytes,
-		&n.TxBytes, &n.CreatedAt,
+		&n.TxBytes, &n.CreatedAt, &localEndpointsRaw, &n.RelayPort,
+		&hubLatenciesRaw, &n.ConnectionMode, &n.RelayHubID,
 	); err != nil {
 		return nil, err
 	}
@@ -154,11 +157,24 @@ func scanNode(sc rowScanner) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: parse node tags: %w", err)
 	}
+	localEndpoints, err := unmarshalStringList(localEndpointsRaw)
+	if err != nil {
+		return nil, fmt.Errorf("store: parse node local_endpoints: %w", err)
+	}
+	hubLatencies, err := unmarshalInt64Map(hubLatenciesRaw)
+	if err != nil {
+		return nil, fmt.Errorf("store: parse node hub_latencies: %w", err)
+	}
 	n.AllowedIPs = allowed
 	n.Tags = tags
+	n.LocalEndpoints = localEndpoints
+	n.HubLatencies = hubLatencies
 	n.IsHub = isHub != 0
 	n.Authorized = authorized != 0
 	n.Ephemeral = ephemeral != 0
+	if n.ConnectionMode == "" {
+		n.ConnectionMode = "direct"
+	}
 	return &n, nil
 }
 
@@ -206,6 +222,23 @@ func (s *Store) RegisterNodeWithPreAuthKey(ctx context.Context, keyID string, no
 	if node.AllowedIPs == nil {
 		node.AllowedIPs = []string{}
 	}
+	localEndpoints, err := marshalStringList(node.LocalEndpoints)
+	if err != nil {
+		return nil, fmt.Errorf("store: encode node local_endpoints: %w", err)
+	}
+	if node.LocalEndpoints == nil {
+		node.LocalEndpoints = []string{}
+	}
+	hubLatencies, err := marshalInt64Map(node.HubLatencies)
+	if err != nil {
+		return nil, fmt.Errorf("store: encode node hub_latencies: %w", err)
+	}
+	if node.HubLatencies == nil {
+		node.HubLatencies = map[string]int64{}
+	}
+	if node.ConnectionMode == "" {
+		node.ConnectionMode = "direct"
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -251,13 +284,15 @@ func (s *Store) RegisterNodeWithPreAuthKey(ctx context.Context, keyID string, no
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO nodes (id, org_id, user_id, name, hostname, public_key, token_hash,
 			mesh_ip, endpoint, listen_port, allowed_ips, tags, is_hub, hub_node_id,
-			authorized, ephemeral, last_seen_at, rx_bytes, tx_bytes, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			authorized, ephemeral, last_seen_at, rx_bytes, tx_bytes, created_at,
+			local_endpoints, relay_port, hub_latencies, connection_mode, relay_hub_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		node.ID, node.OrgID, nullString(node.UserID), node.Name, node.Hostname,
 		node.PublicKey, node.TokenHash, node.MeshIP, node.Endpoint, node.ListenPort,
 		allowedIPs, tags, boolToInt(node.IsHub), nullString(node.HubNodeID),
 		boolToInt(node.Authorized), boolToInt(node.Ephemeral),
-		node.LastSeenAt, node.RxBytes, node.TxBytes, node.CreatedAt)
+		node.LastSeenAt, node.RxBytes, node.TxBytes, node.CreatedAt,
+		localEndpoints, node.RelayPort, hubLatencies, node.ConnectionMode, node.RelayHubID)
 	if err != nil {
 		return nil, fmt.Errorf("store: register node: %w", err)
 	}
@@ -306,6 +341,23 @@ func (s *Store) RegisterNode(ctx context.Context, node *Node) (*Node, error) {
 	if node.AllowedIPs == nil {
 		node.AllowedIPs = []string{}
 	}
+	localEndpoints, err := marshalStringList(node.LocalEndpoints)
+	if err != nil {
+		return nil, fmt.Errorf("store: encode node local_endpoints: %w", err)
+	}
+	if node.LocalEndpoints == nil {
+		node.LocalEndpoints = []string{}
+	}
+	hubLatencies, err := marshalInt64Map(node.HubLatencies)
+	if err != nil {
+		return nil, fmt.Errorf("store: encode node hub_latencies: %w", err)
+	}
+	if node.HubLatencies == nil {
+		node.HubLatencies = map[string]int64{}
+	}
+	if node.ConnectionMode == "" {
+		node.ConnectionMode = "direct"
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -333,13 +385,15 @@ func (s *Store) RegisterNode(ctx context.Context, node *Node) (*Node, error) {
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO nodes (id, org_id, user_id, name, hostname, public_key, token_hash,
 			mesh_ip, endpoint, listen_port, allowed_ips, tags, is_hub, hub_node_id,
-			authorized, ephemeral, last_seen_at, rx_bytes, tx_bytes, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			authorized, ephemeral, last_seen_at, rx_bytes, tx_bytes, created_at,
+			local_endpoints, relay_port, hub_latencies, connection_mode, relay_hub_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		node.ID, node.OrgID, nullString(node.UserID), node.Name, node.Hostname,
 		node.PublicKey, node.TokenHash, node.MeshIP, node.Endpoint, node.ListenPort,
 		allowedIPs, tags, boolToInt(node.IsHub), nullString(node.HubNodeID),
 		boolToInt(node.Authorized), boolToInt(node.Ephemeral),
-		node.LastSeenAt, node.RxBytes, node.TxBytes, node.CreatedAt)
+		node.LastSeenAt, node.RxBytes, node.TxBytes, node.CreatedAt,
+		localEndpoints, node.RelayPort, hubLatencies, node.ConnectionMode, node.RelayHubID)
 	if err != nil {
 		return nil, fmt.Errorf("store: register node: %w", err)
 	}
@@ -461,6 +515,15 @@ func (s *Store) ListOrgNodes(ctx context.Context, orgID string) ([]Node, error) 
 	return queryNodes(ctx, s.db, `
 		SELECT `+nodeColumns+` FROM nodes WHERE org_id = ?
 		ORDER BY created_at, id`, orgID)
+}
+
+// ListOrgHubs returns all authorized hub nodes in an organization, excluding
+// excludeNodeID, ordered by created_at, id.
+func (s *Store) ListOrgHubs(ctx context.Context, orgID, excludeNodeID string) ([]Node, error) {
+	return queryNodes(ctx, s.db, `
+		SELECT `+nodeColumns+` FROM nodes
+		WHERE org_id = ? AND authorized = 1 AND is_hub = 1 AND id <> ?
+		ORDER BY created_at, id`, orgID, excludeNodeID)
 }
 
 // ListActivePeersForNode returns authorized peers in the same organization as
@@ -595,6 +658,22 @@ func hubSpokeUnpinnedSpokePeers(self *Node, org *Organization, nodes []Node) []N
 	if len(hubs) == 0 {
 		return []Node{}
 	}
+	// Prefer the lowest measured-latency hub as the primary hub. Measured hubs
+	// sort ahead of unmeasured hubs; stable sort preserves created_at, id order
+	// for ties and unmeasured hubs.
+	sort.SliceStable(hubs, func(i, j int) bool {
+		li, measuredI := self.HubLatencies[hubs[i].ID]
+		lj, measuredJ := self.HubLatencies[hubs[j].ID]
+		measuredI = measuredI && li > 0
+		measuredJ = measuredJ && lj > 0
+		if measuredI != measuredJ {
+			return measuredI
+		}
+		if measuredI && li != lj {
+			return li < lj
+		}
+		return false
+	})
 	used := make(map[string]struct{})
 	assignedToSecondary := make(map[string]struct{})
 	peers := make([]Node, 0, len(hubs))
@@ -650,17 +729,57 @@ func hubSpokeUnpinnedSpokePeers(self *Node, org *Organization, nodes []Node) []N
 	return peers
 }
 
-// UpdateNodeSync updates runtime synchronization fields reported by a node.
-func (s *Store) UpdateNodeSync(ctx context.Context, nodeID, endpoint string, listenPort int, rxBytes, txBytes int64) error {
+// NodeSyncUpdate carries runtime synchronization fields reported by a node.
+type NodeSyncUpdate struct {
+	Endpoint       string
+	ListenPort     int
+	LocalEndpoints []string
+	RelayPort      int
+	HubLatencies   map[string]int64
+	ConnectionMode string
+	RelayHubID     string
+	RxBytes        int64
+	TxBytes        int64
+}
+
+// UpdateNodeSyncFull updates all runtime synchronization fields reported by a
+// node, including NAT traversal and relay metadata.
+func (s *Store) UpdateNodeSyncFull(ctx context.Context, nodeID string, upd NodeSyncUpdate) error {
+	localEndpoints, err := marshalStringList(upd.LocalEndpoints)
+	if err != nil {
+		return fmt.Errorf("store: encode node local_endpoints: %w", err)
+	}
+	hubLatencies, err := marshalInt64Map(upd.HubLatencies)
+	if err != nil {
+		return fmt.Errorf("store: encode node hub_latencies: %w", err)
+	}
+	if upd.ConnectionMode == "" {
+		upd.ConnectionMode = "direct"
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE nodes
-		SET endpoint = ?, listen_port = ?, rx_bytes = ?, tx_bytes = ?, last_seen_at = ?
+		SET endpoint = ?, listen_port = ?, local_endpoints = ?, relay_port = ?,
+			hub_latencies = ?, connection_mode = ?, relay_hub_id = ?,
+			rx_bytes = ?, tx_bytes = ?, last_seen_at = ?
 		WHERE id = ?`,
-		endpoint, listenPort, rxBytes, txBytes, nowUnix(), nodeID)
+		upd.Endpoint, upd.ListenPort, localEndpoints, upd.RelayPort,
+		hubLatencies, upd.ConnectionMode, upd.RelayHubID,
+		upd.RxBytes, upd.TxBytes, nowUnix(), nodeID)
 	if err != nil {
 		return fmt.Errorf("store: update node sync: %w", err)
 	}
 	return requireAffected(res, "node")
+}
+
+// UpdateNodeSync updates the legacy runtime synchronization fields reported by
+// a node.
+func (s *Store) UpdateNodeSync(ctx context.Context, nodeID, endpoint string, listenPort int, rxBytes, txBytes int64) error {
+	return s.UpdateNodeSyncFull(ctx, nodeID, NodeSyncUpdate{
+		Endpoint:   endpoint,
+		ListenPort: listenPort,
+		RxBytes:    rxBytes,
+		TxBytes:    txBytes,
+	})
 }
 
 // UpdateNode updates administrative node fields (name, authorized, tags,

@@ -2,6 +2,8 @@
 
 Managed Mesh VPN の組織は `mesh`（Full Mesh）と `hub-spoke` の 2 つのトポロジーモードを持ちます。このドキュメントでは、Full Mesh のスケーリング上の問題、Hub-Spoke への切り替え方法、Hub の昇格と Spoke の固定、必要な Linux ネットワーク設定を説明します。
 
+NAT 越えの直接接続（UDP ホールパンチング）や Hub リレーへのフォールバック、レイテンシ基準の Hub 自動選択の詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。
+
 ## 1. Full Mesh の O(N²) 問題
 
 既定の `mesh` モードでは、組織内の承認済み（`authorized = true`）ノードは互いに直接 WireGuard ピアを張ります。
@@ -18,9 +20,10 @@ Managed Mesh VPN の組織は `mesh`（Full Mesh）と `hub-spoke` の 2 つの�
   - 組織内の他の承認済み Hub すべてと接続し、Hub 間バックボーンを形成します。
   - 自分に固定された Spoke（`hub_node_id` が自分の ID）と、どの Hub にも固定されていない（`hub_node_id` が空の）承認済み Spoke に接続します。
   - 別の Hub `H` をピアにするとき、`H` 自身の追加 `AllowedIPs` とメッシュ IP（`/32`）に加え、`H` に固定された Spoke の `AllowedIPs` も集約します（重複は除去）。
+  - `vpnclient` は Hub 上で UDP Probe + Hub Relay サーバーを `relay_port`（`--relay-port`、既定は `listen_port + 1`）で自動起動し、直接接続できないノードの中継点になります。
 - **Spoke ノード**
   - 特定の Hub に固定されている場合（`hub_node_id != ""`）、その Hub が承認済みかつ Hub である場合に限り、その Hub のみと接続します。Hub 側の AllowedIPs には組織 CIDR と組織内の他ノードの追加 `AllowedIPs` が含まれます。
-  - 固定されていない場合（`hub_node_id == ""`）、承認済みの全 Hub に接続します（マルチ Hub 構成）。重複する CIDR を 1 つのインターフェース上で複数ピアに割り当てないよう、最初の Hub（作成日時順の先頭）が組織 CIDR を担当し、残りの Hub は自身と固定 Spoke の経路を担当します。
+  - 固定されていない場合（`hub_node_id == ""`）、承認済みの全 Hub に接続します（マルチ Hub 構成）。重複する CIDR を 1 つのインターフェース上で複数ピアに割り当てないよう、計測済みレイテンシ（`hub_latencies`）が最小の Hub がプライマリとなり組織 CIDR を担当し、残りの Hub は自身と固定 Spoke の経路を担当します。未計測の Hub は次点として扱われ、計測済み Hub がない場合は `created_at, id` 順の先頭がプライマリになります。詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。
 - **Hub が 0 台の場合**
   - `hub-spoke` モードで承認済み Hub が 1 台も存在しない場合、Spoke に返されるピア一覧は空 `[]` になります。UI の **VPN Clients** 画面にも、承認済み Hub を昇格するよう警告バナーが表示されます。
 - **Hub の降格**
@@ -86,7 +89,7 @@ X-Requested-With: managed-vpn
 
 `hub-spoke` モードの **Role** 列では、非 Hub ノードにコンパクトなセレクトボックスが表示されます。
 
-- **Auto (All Hubs)**（値 `""`、`hub_node_id` を送信）: その Spoke は承認済みの全 Hub に接続します。Hub が 1 台ならその Hub に接続し、複数台なら全 Hub を利用します（先頭 Hub が組織 CIDR の経路を担当）。
+- **Auto (All Hubs)**（値 `""`、`hub_node_id` を送信）: その Spoke は承認済みの全 Hub に接続します。Hub が 1 台ならその Hub に接続し、複数台なら全 Hub を利用します。プライマリ Hub（組織 CIDR の経路を担当）は、クライアントが計測した `hub_latencies` を基に最も低レイテンシの Hub が自動選択されます。未計測の Hub は計測済み Hub の後ろに回され、同条件では `created_at, id` 順で選ばれます。
 - **特定の Hub 名**: その Spoke は指定した Hub のみをピアにします。拠点ごとに Hub を置く場合や、特定の Hub をプライマリにしたい場合に利用します。
 
 API では次のように指定します。
@@ -135,7 +138,8 @@ Hub として動作させるには、この設定を必ず `1` にしてくだ�
 ### ファイアウォール / NAT
 
 - **Hub 側**
-  - WireGuard の UDP リッスンポート（既定 `51820`）を外部（Spoke および他 Hub）から許可します。
+  - WireGuard の UDP リッスンポート（既定 `51820`、`--port`）を外部（Spoke および他 Hub）から許可します。
+  - UDP Probe + Hub Relay サーバーのポート（`--relay-port`、既定 `51821` = `listen_port + 1`）を外部（Spoke および他 Hub）から許可します。直接接続できないノードはこのポート経由で Hub にリレーされます。詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。
   - フォワーディングを許可します（例: `FORWARD` チェーンで `wg0` の出入りを許可、または `ufw route allow in on wg0 out on wg0` など）。
   - 組織 CIDR（例: `100.64.1.0/24`）および追加の `AllowedIPs` のトラフィックを許可します。
   - マスカレード（NAT）は、Spoke から Hub の通常ネットワーク（インターネットや社内 LAN）へ出たい場合にのみ必要です。Spoke 同士をメッシュ IP のまま到達させたいだけなら NAT は不要です。NAT する場合は `AllowedIPs` と戻り経路（SNAT/MASQUERADE の対象インターフェース）に注意してください。たとえば:
@@ -151,7 +155,11 @@ Hub として動作させるには、この設定を必ず `1` にしてくだ�
 
 - **Spoke 側**
   - WireGuard の UDP ポート（既定 `51820`）をピア（Hub や他 Spoke）から許可します。
+  - STUN/Probe（UDP `3478`、コントロールプレーンで有効な場合）、ピアの WireGuard（UDP `51820`）、Hub のリレー（UDP `51821`）への外向き UDP を許可します。Hub の NAT/ファイアウォールで `51821` が到達可能であれば、直接ホールパンチングに失敗してもリレー経由で接続できます。
   - `AllowedIPs` に含まれる組織 CIDR / 追加 CIDR へのルーティングは `vpnclient` が netlink で自動設定しますが、ホストの `FORWARD` / `INPUT` ポリシーで `wg0` の通信が拒否されていないか確認してください。
+
+- **コントロールプレーン側（STUN を有効にする場合）**
+  - `STUN_ADDR`（例: `:3478`）を設定した場合、UDP `3478` をクライアントおよび Hub から許可します。`PUBLIC_STUN_ENDPOINT`（例: `vpn.example.com:3478`）を外部から到達可能なアドレスに設定すると、クライアントが反射エンドポイントを検出できます。
 
 - **追加ルート（`allowed_ips`）を Hub 経由で広告する場合**
   - ノードの `allowed_ips` に追加 CIDR を設定すると、Hub 側のピア計算でその経路が集約されます。Hub から先のネットワークへの戻り経路（Hub 上で Spoke のメッシュ IP または CIDR 宛てのルート）が必要になることがあります。
@@ -160,7 +168,9 @@ Hub として動作させるには、この設定を必ず `1` にしてくだ�
 
 - **VPN Clients** 画面で、`hub-spoke` モード時に `Role` 列が `Hub` / `Spoke` と表示され、承認済み Hub が 1 台以上あること（警告バナーが消えていること）。
 - Spoke の Role 列のセレクトが `Auto (All Hubs)` または目的の Hub になっていること。
+- Endpoint / Connection 列で各ノードの接続状態（`Direct` / `Relayed` / `Hub Relay`）と最寄り Hub のレイテンシが確認できること。未固定 Spoke では最小レイテンシの Hub がプライマリになっていること。
 - Hub 上で `sysctl net.ipv4.ip_forward` が `1` であること。
 - Hub 上で `wg show` を実行し、Spoke からのハンドシェイクが確立していること。
+- Hub 上で UDP `51821`（`--relay-port`）がリッスンしていること。
 - Spoke から別の Spoke のメッシュ IP へ `ping` し、Hub 経由で疎通すること。
 - モードを `mesh` に戻すと、全承認済みノードが再び直接ピアになること。

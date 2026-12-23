@@ -33,6 +33,42 @@ function isNodeOnline(node: VPNNode): boolean {
   return Date.now() / 1000 - node.last_seen_at < ONLINE_WINDOW_SECONDS;
 }
 
+function nearestHubLatency(node: VPNNode): number | null {
+  if (!node.hub_latencies) {
+    return null;
+  }
+  const latencies = Object.values(node.hub_latencies).filter(
+    (value): value is number =>
+      typeof value === "number" && Number.isFinite(value),
+  );
+  if (latencies.length === 0) {
+    return null;
+  }
+  return Math.round(Math.min(...latencies));
+}
+
+function connectionBadge(
+  node: VPNNode,
+  nodes: VPNNode[],
+): { label: string; colorPalette: "green" | "purple" | "blue" } {
+  if (node.is_hub && (node.relay_port ?? 0) > 0) {
+    return { label: "Hub Relay", colorPalette: "blue" };
+  }
+  if (node.connection_mode === "relayed" || node.relay_hub_id) {
+    const relayHub = nodes.find(
+      (candidate) => candidate.id === node.relay_hub_id && candidate.is_hub,
+    );
+    const relayHubName = relayHub
+      ? relayHub.name || relayHub.hostname || relayHub.id
+      : "";
+    return {
+      label: relayHubName ? `Relayed via ${relayHubName}` : "Relayed",
+      colorPalette: "purple",
+    };
+  }
+  return { label: "Direct", colorPalette: "green" };
+}
+
 function AddMachineDialog({
   open,
   onOpenChange,
@@ -510,7 +546,7 @@ export function MachinesPage() {
                 <Table.ColumnHeader>Name / Hostname</Table.ColumnHeader>
                 <Table.ColumnHeader>Role</Table.ColumnHeader>
                 <Table.ColumnHeader>Mesh IP</Table.ColumnHeader>
-                <Table.ColumnHeader>Endpoint</Table.ColumnHeader>
+                <Table.ColumnHeader>Endpoint / Connection</Table.ColumnHeader>
                 <Table.ColumnHeader>Last Seen</Table.ColumnHeader>
                 <Table.ColumnHeader>Authorized</Table.ColumnHeader>
                 <Table.ColumnHeader textAlign="end">Actions</Table.ColumnHeader>
@@ -519,6 +555,8 @@ export function MachinesPage() {
             <Table.Body>
               {nodes.map((node) => {
                 const online = isNodeOnline(node);
+                const connection = connectionBadge(node, nodes);
+                const nearestLatency = nearestHubLatency(node);
                 return (
                   <Table.Row key={node.id}>
                     <Table.Cell>
@@ -595,9 +633,34 @@ export function MachinesPage() {
                       </Text>
                     </Table.Cell>
                     <Table.Cell>
-                      <Text fontSize="xs" fontFamily="mono">
-                        {node.endpoint || "—"}
-                      </Text>
+                      <VStack align="flex-start" gap="1">
+                        <Flex align="center" gap="1.5" wrap="wrap">
+                          <Badge
+                            size="sm"
+                            variant="subtle"
+                            colorPalette={connection.colorPalette}
+                          >
+                            {connection.label}
+                          </Badge>
+                          {nearestLatency !== null ? (
+                            <Text
+                              fontSize="xs"
+                              fontFamily="mono"
+                              color="fg.muted"
+                            >
+                              {nearestLatency} ms
+                            </Text>
+                          ) : null}
+                        </Flex>
+                        <Text
+                          fontSize="xs"
+                          fontFamily="mono"
+                          color="fg.muted"
+                          wordBreak="break-all"
+                        >
+                          {node.endpoint || "—"}
+                        </Text>
+                      </VStack>
                     </Table.Cell>
                     <Table.Cell>
                       <Text fontSize="xs">

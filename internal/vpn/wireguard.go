@@ -268,6 +268,24 @@ func (m *WireGuardManager) DeviceStats(iface string) (rxBytes, txBytes int64, er
 	return rxBytes, txBytes, nil
 }
 
+// PeerHandshakes returns the latest handshake time for each configured peer
+// keyed by the base64-encoded public key.
+func (m *WireGuardManager) PeerHandshakes(iface string) (map[string]time.Time, error) {
+	client, err := m.getClient()
+	if err != nil {
+		return nil, err
+	}
+	dev, err := client.Device(iface)
+	if err != nil {
+		return nil, fmt.Errorf("get wireguard device %q: %w", iface, err)
+	}
+	out := make(map[string]time.Time, len(dev.Peers))
+	for _, peer := range dev.Peers {
+		out[peer.PublicKey.String()] = peer.LastHandshakeTime
+	}
+	return out, nil
+}
+
 // Close releases the underlying wgctrl client.
 func (m *WireGuardManager) Close() error {
 	m.mu.Lock()

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -18,6 +19,16 @@ import (
 
 const persistentKeepaliveSec = 25
 
+// HubInfo describes an authorized hub in an organization for relay/latency
+// probing.
+type HubInfo struct {
+	NodeID    string `json:"node_id"`
+	Name      string `json:"name"`
+	PublicKey string `json:"public_key"`
+	Endpoint  string `json:"endpoint"`
+	RelayPort int    `json:"relay_port"`
+}
+
 type peerConfig struct {
 	NodeID                 string   `json:"node_id"`
 	Name                   string   `json:"name"`
@@ -26,6 +37,9 @@ type peerConfig struct {
 	Endpoint               string   `json:"endpoint"`
 	AllowedIPs             []string `json:"allowed_ips"`
 	PersistentKeepaliveSec int      `json:"persistent_keepalive_sec"`
+	LocalEndpoints         []string `json:"local_endpoints"`
+	RelayPort              int      `json:"relay_port"`
+	IsHub                  bool     `json:"is_hub"`
 }
 
 func buildPeers(nodes []store.Node) []peerConfig {
@@ -35,6 +49,10 @@ func buildPeers(nodes []store.Node) []peerConfig {
 		if allowed == nil {
 			allowed = []string{}
 		}
+		localEndpoints := n.LocalEndpoints
+		if localEndpoints == nil {
+			localEndpoints = []string{}
+		}
 		peers = append(peers, peerConfig{
 			NodeID:                 n.ID,
 			Name:                   n.Name,
@@ -43,9 +61,83 @@ func buildPeers(nodes []store.Node) []peerConfig {
 			Endpoint:               n.Endpoint,
 			AllowedIPs:             allowed,
 			PersistentKeepaliveSec: persistentKeepaliveSec,
+			LocalEndpoints:         localEndpoints,
+			RelayPort:              n.RelayPort,
+			IsHub:                  n.IsHub,
 		})
 	}
 	return peers
+}
+
+func normalizeConnectionMode(raw string) (string, bool) {
+	mode := strings.TrimSpace(raw)
+	if mode == "" {
+		return "direct", true
+	}
+	switch mode {
+	case "direct", "relayed", "hub":
+		return mode, true
+	default:
+		return "", false
+	}
+}
+
+func normalizeLocalEndpoints(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, ep := range in {
+		ep = strings.TrimSpace(ep)
+		if ep != "" {
+			out = append(out, ep)
+		}
+	}
+	return out
+}
+
+func normalizeHubLatencies(in map[string]int64) map[string]int64 {
+	out := make(map[string]int64, len(in))
+	for id, latency := range in {
+		if id != "" {
+			out[id] = latency
+		}
+	}
+	return out
+}
+
+func (s *Server) stunServers() []string {
+	out := []string{}
+	ep := strings.TrimSpace(s.Config.PublicSTUNEndpoint)
+	if ep == "" {
+		ep = strings.TrimSpace(s.Config.STUNAddr)
+	}
+	if ep != "" {
+		out = append(out, ep)
+	}
+	return out
+}
+
+func hubsToInfo(hubs []store.Node) []HubInfo {
+	out := make([]HubInfo, 0, len(hubs))
+	for _, h := range hubs {
+		out = append(out, HubInfo{
+			NodeID:    h.ID,
+			Name:      h.Name,
+			PublicKey: h.PublicKey,
+			Endpoint:  h.Endpoint,
+			RelayPort: h.RelayPort,
+		})
+	}
+	return out
+}
+
+func (s *Server) listOrgHubs(ctx context.Context, node *store.Node) ([]HubInfo, error) {
+	if !node.Authorized {
+		return []HubInfo{}, nil
+	}
+	hubs, err := s.Store.ListOrgHubs(ctx, node.OrgID, node.ID)
+	if err != nil {
+		return nil, err
+	}
+	return hubsToInfo(hubs), nil
 }
 
 func validWireGuardPublicKey(raw string) bool {
@@ -62,11 +154,16 @@ func sha256Hex(s string) string {
 }
 
 type vpnRegisterRequest struct {
-	AuthKey    string `json:"auth_key"`
-	PublicKey  string `json:"public_key"`
-	Hostname   string `json:"hostname"`
-	ListenPort int    `json:"listen_port"`
-	Endpoint   string `json:"endpoint"`
+	AuthKey        string           `json:"auth_key"`
+	PublicKey      string           `json:"public_key"`
+	Hostname       string           `json:"hostname"`
+	ListenPort     int              `json:"listen_port"`
+	Endpoint       string           `json:"endpoint"`
+	LocalEndpoints []string         `json:"local_endpoints"`
+	RelayPort      int              `json:"relay_port"`
+	HubLatencies   map[string]int64 `json:"hub_latencies"`
+	ConnectionMode string           `json:"connection_mode"`
+	RelayHubID     string           `json:"relay_hub_id"`
 }
 
 type vpnRegisterResponse struct {
@@ -78,6 +175,8 @@ type vpnRegisterResponse struct {
 	TopologyMode string       `json:"topology_mode"`
 	IsHub        bool         `json:"is_hub"`
 	Peers        []peerConfig `json:"peers"`
+	STUNServers  []string     `json:"stun_servers"`
+	Hubs         []HubInfo    `json:"hubs"`
 }
 
 func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
@@ -90,6 +189,11 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 	publicKey := strings.TrimSpace(req.PublicKey)
 	if rawKey == "" || publicKey == "" {
 		writeError(w, http.StatusBadRequest, "auth_key and public_key are required")
+		return
+	}
+	connectionMode, ok := normalizeConnectionMode(req.ConnectionMode)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid connection_mode")
 		return
 	}
 	if !validWireGuardPublicKey(publicKey) {
@@ -130,16 +234,21 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 		tags = []string{}
 	}
 	node, err := s.Store.RegisterNodeWithPreAuthKey(r.Context(), key.ID, time.Now().Unix(), &store.Node{
-		OrgID:      key.OrgID,
-		UserID:     key.CreatedBy,
-		Name:       hostname,
-		Hostname:   hostname,
-		PublicKey:  publicKey,
-		TokenHash:  sha256Hex(nodeToken),
-		Endpoint:   strings.TrimSpace(req.Endpoint),
-		ListenPort: listenPort,
-		Tags:       tags,
-		Ephemeral:  key.Ephemeral,
+		OrgID:          key.OrgID,
+		UserID:         key.CreatedBy,
+		Name:           hostname,
+		Hostname:       hostname,
+		PublicKey:      publicKey,
+		TokenHash:      sha256Hex(nodeToken),
+		Endpoint:       strings.TrimSpace(req.Endpoint),
+		ListenPort:     listenPort,
+		LocalEndpoints: normalizeLocalEndpoints(req.LocalEndpoints),
+		RelayPort:      req.RelayPort,
+		HubLatencies:   normalizeHubLatencies(req.HubLatencies),
+		ConnectionMode: connectionMode,
+		RelayHubID:     strings.TrimSpace(req.RelayHubID),
+		Tags:           tags,
+		Ephemeral:      key.Ephemeral,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidPreAuthKey) {
@@ -167,6 +276,11 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list peers")
 		return
 	}
+	hubs, err := s.listOrgHubs(r.Context(), node)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list hubs")
+		return
+	}
 	s.audit(r, key.CreatedBy, "", "vpn_node_registered", "org="+node.OrgID+" node="+node.ID)
 	writeJSON(w, http.StatusCreated, vpnRegisterResponse{
 		NodeID:       node.ID,
@@ -177,14 +291,21 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 		TopologyMode: org.TopologyMode,
 		IsHub:        node.IsHub,
 		Peers:        buildPeers(peers),
+		STUNServers:  s.stunServers(),
+		Hubs:         hubs,
 	})
 }
 
 type vpnSyncRequest struct {
-	Endpoint   string `json:"endpoint"`
-	ListenPort int    `json:"listen_port"`
-	RxBytes    int64  `json:"rx_bytes"`
-	TxBytes    int64  `json:"tx_bytes"`
+	Endpoint       string           `json:"endpoint"`
+	ListenPort     int              `json:"listen_port"`
+	RxBytes        int64            `json:"rx_bytes"`
+	TxBytes        int64            `json:"tx_bytes"`
+	LocalEndpoints []string         `json:"local_endpoints"`
+	RelayPort      int              `json:"relay_port"`
+	HubLatencies   map[string]int64 `json:"hub_latencies"`
+	ConnectionMode string           `json:"connection_mode"`
+	RelayHubID     string           `json:"relay_hub_id"`
 }
 
 type vpnSyncResponse struct {
@@ -195,6 +316,8 @@ type vpnSyncResponse struct {
 	TopologyMode string       `json:"topology_mode"`
 	IsHub        bool         `json:"is_hub"`
 	Peers        []peerConfig `json:"peers"`
+	STUNServers  []string     `json:"stun_servers"`
+	Hubs         []HubInfo    `json:"hubs"`
 }
 
 func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
@@ -231,8 +354,30 @@ func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
 			endpoint = net.JoinHostPort(ip, strconv.Itoa(listenPort))
 		}
 	}
-	if err := s.Store.UpdateNodeSync(r.Context(), node.ID, endpoint, listenPort, req.RxBytes, req.TxBytes); err != nil {
+	connectionMode, ok := normalizeConnectionMode(req.ConnectionMode)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid connection_mode")
+		return
+	}
+	if err := s.Store.UpdateNodeSyncFull(r.Context(), node.ID, store.NodeSyncUpdate{
+		Endpoint:       endpoint,
+		ListenPort:     listenPort,
+		LocalEndpoints: normalizeLocalEndpoints(req.LocalEndpoints),
+		RelayPort:      req.RelayPort,
+		HubLatencies:   normalizeHubLatencies(req.HubLatencies),
+		ConnectionMode: connectionMode,
+		RelayHubID:     strings.TrimSpace(req.RelayHubID),
+		RxBytes:        req.RxBytes,
+		TxBytes:        req.TxBytes,
+	}); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update node sync")
+		return
+	}
+	// Reload the node so newly reported hub latencies are visible when
+	// computing the peer list (latency-based primary hub selection).
+	node, err = s.Store.GetNodeByID(r.Context(), node.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reload node")
 		return
 	}
 	org, err := s.Store.GetOrgByID(r.Context(), node.OrgID)
@@ -251,6 +396,11 @@ func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
 	} else {
 		peers = []peerConfig{}
 	}
+	hubs, err := s.listOrgHubs(r.Context(), node)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list hubs")
+		return
+	}
 	writeJSON(w, http.StatusOK, vpnSyncResponse{
 		NodeID:       node.ID,
 		MeshIP:       node.MeshIP,
@@ -259,5 +409,7 @@ func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
 		TopologyMode: org.TopologyMode,
 		IsHub:        node.IsHub,
 		Peers:        peers,
+		STUNServers:  s.stunServers(),
+		Hubs:         hubs,
 	})
 }

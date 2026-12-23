@@ -32,6 +32,8 @@ type Config struct {
 	SessionAbsoluteTimeout time.Duration `json:"session_absolute_timeout"`
 	AuditSalt              string        `json:"-"`
 	StaticDir              string        `json:"static_dir"`
+	STUNAddr               string        `json:"stun_addr"`
+	PublicSTUNEndpoint     string        `json:"public_stun_endpoint"`
 }
 
 // Load reads configuration from environment variables, applying sensible
@@ -46,6 +48,8 @@ func Load() (*Config, error) {
 		SessionIdleTimeout:     DefaultSessionIdleTimeout,
 		SessionAbsoluteTimeout: DefaultSessionAbsoluteTimeout,
 		StaticDir:              envString("STATIC_DIR", DefaultStaticDir),
+		STUNAddr:               envString("STUN_ADDR", ""),
+		PublicSTUNEndpoint:     envString("PUBLIC_STUN_ENDPOINT", ""),
 	}
 
 	if raw := envString("SECURE_COOKIES", ""); raw != "" {

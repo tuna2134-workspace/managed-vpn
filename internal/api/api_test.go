@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -1080,6 +1081,327 @@ func TestHubSpokeTopologyAPI(t *testing.T) {
 		}
 	}
 	_ = adminClient
+}
+
+func TestStartProbeServer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, err := StartProbeServer(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("StartProbeServer: %v", err)
+	}
+	if addr == nil || addr.Network() != "udp" {
+		t.Fatalf("bound addr = %v, want udp addr", addr)
+	}
+
+	conn, err := net.Dial("udp", addr.String())
+	if err != nil {
+		t.Fatalf("dial probe server: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+
+	nonce := []byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80}
+	req := append([]byte("MVPN"), 0x01)
+	req = append(req, nonce...)
+	if _, err := conn.Write(req); err != nil {
+		t.Fatalf("write probe request: %v", err)
+	}
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read probe response: %v", err)
+	}
+	resp := buf[:n]
+	if len(resp) < 5+8+1 {
+		t.Fatalf("probe response too short: %x", resp)
+	}
+	if string(resp[:4]) != "MVPN" || resp[4] != 0x02 {
+		t.Fatalf("probe response header = %x, want MVPN/0x02", resp[:5])
+	}
+	if !bytes.Equal(resp[5:13], nonce) {
+		t.Errorf("probe response nonce = %x, want %x", resp[5:13], nonce)
+	}
+	addrLen := int(resp[13])
+	if len(resp) != 14+addrLen {
+		t.Fatalf("probe response length = %d, addrLen = %d", len(resp), addrLen)
+	}
+	observed := string(resp[14:])
+	if observed != conn.LocalAddr().String() {
+		t.Errorf("observed addr = %q, want %q", observed, conn.LocalAddr().String())
+	}
+
+	cancel()
+}
+
+func TestVPNNATTraversalAndLatencyHubAPI(t *testing.T) {
+	env := newTestEnv(t)
+	env.cfg.PublicSTUNEndpoint = "stun.example.com:3478"
+	adminClient := newClient(t)
+	_, orgA := env.setupAdmin(adminClient)
+	orgB := env.createOrg(adminClient, "Beta NAT", "beta-nat")
+
+	resp, data := env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID, map[string]any{
+		"topology_mode": "hub-spoke",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set hub-spoke = %d %s", resp.StatusCode, data)
+	}
+	_, rawKeyA := env.createKey(adminClient, orgA.ID, true)
+	_, rawKeyB := env.createKey(adminClient, orgB.ID, true)
+
+	register := func(key, hostname string, seed byte, extra map[string]any) vpnRegisterResponse {
+		t.Helper()
+		body := map[string]any{
+			"auth_key":    key,
+			"public_key":  wgPublicKey(seed),
+			"hostname":    hostname,
+			"listen_port": 51820,
+		}
+		for k, v := range extra {
+			body[k] = v
+		}
+		resp, data := env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", body)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s = %d %s", hostname, resp.StatusCode, data)
+		}
+		var out vpnRegisterResponse
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("decode register %s: %v", hostname, err)
+		}
+		return out
+	}
+	hub1 := register(rawKeyA, "nat-hub-1", 41, map[string]any{
+		"endpoint":        "198.51.100.1:51820",
+		"local_endpoints": []string{"10.0.0.1:51820"},
+		"relay_port":      51820,
+		"connection_mode": "hub",
+	})
+	hub2 := register(rawKeyA, "nat-hub-2", 42, map[string]any{
+		"endpoint":        "198.51.100.2:51820",
+		"local_endpoints": []string{"10.0.0.2:51820"},
+		"relay_port":      51821,
+		"connection_mode": "hub",
+	})
+	spoke := register(rawKeyA, "nat-spoke", 43, nil)
+	orgBHub := register(rawKeyB, "nat-org-b-hub", 44, nil)
+
+	if len(spoke.STUNServers) != 1 || spoke.STUNServers[0] != "stun.example.com:3478" {
+		t.Fatalf("register stun_servers = %v, want [stun.example.com:3478]", spoke.STUNServers)
+	}
+	if spoke.Hubs == nil || len(spoke.Hubs) != 0 {
+		t.Fatalf("register hubs = %#v, want empty non-nil slice", spoke.Hubs)
+	}
+
+	// Registration persists NAT traversal fields.
+	persistedHub2, err := env.st.GetNodeByID(env.ctx, hub2.NodeID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(hub2): %v", err)
+	}
+	if persistedHub2.RelayPort != 51821 || persistedHub2.ConnectionMode != "hub" ||
+		len(persistedHub2.LocalEndpoints) != 1 || persistedHub2.LocalEndpoints[0] != "10.0.0.2:51820" {
+		t.Fatalf("registered NAT fields not persisted: %+v", persistedHub2)
+	}
+
+	patchNode := func(orgID, nodeID string) {
+		t.Helper()
+		resp, data := env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgID+"/nodes/"+nodeID, map[string]any{
+			"is_hub": true,
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("promote %s = %d %s", nodeID, resp.StatusCode, data)
+		}
+	}
+	patchNode(orgA.ID, hub1.NodeID)
+	patchNode(orgA.ID, hub2.NodeID)
+	patchNode(orgB.ID, orgBHub.NodeID)
+
+	if _, err := env.st.DB().Exec(`UPDATE nodes SET created_at = 100 WHERE id = ?`, hub1.NodeID); err != nil {
+		t.Fatalf("set hub1 created_at: %v", err)
+	}
+	if _, err := env.st.DB().Exec(`UPDATE nodes SET created_at = 200 WHERE id = ?`, hub2.NodeID); err != nil {
+		t.Fatalf("set hub2 created_at: %v", err)
+	}
+
+	syncNode := func(token string, body map[string]any) (int, []byte, vpnSyncResponse) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal sync body: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/vpn/sync", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("new sync request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("sync request: %v", err)
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var out vpnSyncResponse
+		if resp.StatusCode == http.StatusOK {
+			if err := json.Unmarshal(data, &out); err != nil {
+				t.Fatalf("decode sync: %v (%s)", err, data)
+			}
+		}
+		return resp.StatusCode, data, out
+	}
+	contains := func(values []string, want string) bool {
+		for _, v := range values {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Sync reports stun_servers/hubs and persists all NAT traversal fields.
+	status, data, syncOut := syncNode(spoke.NodeToken, map[string]any{
+		"endpoint":        "203.0.113.3:51820",
+		"listen_port":     51820,
+		"local_endpoints": []string{"192.168.50.3:51820"},
+		"relay_port":      51830,
+		"hub_latencies": map[string]int64{
+			hub1.NodeID: 45,
+			hub2.NodeID: 8,
+		},
+		"connection_mode": "relayed",
+		"relay_hub_id":    hub2.NodeID,
+		"rx_bytes":        111,
+		"tx_bytes":        222,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("sync spoke = %d %s", status, data)
+	}
+	if len(syncOut.STUNServers) != 1 || syncOut.STUNServers[0] != "stun.example.com:3478" {
+		t.Errorf("sync stun_servers = %v, want [stun.example.com:3478]", syncOut.STUNServers)
+	}
+	if len(syncOut.Hubs) != 2 {
+		t.Fatalf("sync hubs = %+v, want hub1 and hub2 only", syncOut.Hubs)
+	}
+	hubsByID := map[string]HubInfo{}
+	for _, h := range syncOut.Hubs {
+		hubsByID[h.NodeID] = h
+	}
+	gotHub2, ok := hubsByID[hub2.NodeID]
+	if !ok {
+		t.Fatalf("sync hubs missing hub2: %+v", syncOut.Hubs)
+	}
+	if gotHub2.Name != "nat-hub-2" || gotHub2.PublicKey != wgPublicKey(42) ||
+		gotHub2.Endpoint != "198.51.100.2:51820" || gotHub2.RelayPort != 51821 {
+		t.Errorf("hub2 info = %+v", gotHub2)
+	}
+	if _, ok := hubsByID[hub1.NodeID]; !ok {
+		t.Errorf("sync hubs missing hub1: %+v", syncOut.Hubs)
+	}
+	if _, ok := hubsByID[spoke.NodeID]; ok {
+		t.Errorf("sync hubs must exclude self")
+	}
+	if _, ok := hubsByID[orgBHub.NodeID]; ok {
+		t.Errorf("sync hubs leaked cross-org hub")
+	}
+
+	// New hub_latencies take effect on this very sync response: hub2 (8ms)
+	// becomes primary and receives org.CIDR despite being created later.
+	if len(syncOut.Peers) != 2 {
+		t.Fatalf("sync peers = %+v, want two hubs", syncOut.Peers)
+	}
+	if syncOut.Peers[0].NodeID != hub2.NodeID || syncOut.Peers[1].NodeID != hub1.NodeID {
+		t.Fatalf("sync peer order = [%s,%s], want [hub2,hub1] by latency",
+			syncOut.Peers[0].NodeID, syncOut.Peers[1].NodeID)
+	}
+	if !contains(syncOut.Peers[0].AllowedIPs, orgA.CIDR) {
+		t.Errorf("latency primary hub2 AllowedIPs missing org CIDR %q: %v", orgA.CIDR, syncOut.Peers[0].AllowedIPs)
+	}
+	if contains(syncOut.Peers[1].AllowedIPs, orgA.CIDR) {
+		t.Errorf("secondary hub1 must not receive org CIDR: %v", syncOut.Peers[1].AllowedIPs)
+	}
+	if !syncOut.Peers[0].IsHub || syncOut.Peers[0].RelayPort != 51821 ||
+		len(syncOut.Peers[0].LocalEndpoints) != 1 || syncOut.Peers[0].LocalEndpoints[0] != "10.0.0.2:51820" {
+		t.Errorf("peerConfig NAT fields = %+v", syncOut.Peers[0])
+	}
+
+	persistedSpoke, err := env.st.GetNodeByID(env.ctx, spoke.NodeID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(spoke): %v", err)
+	}
+	if persistedSpoke.LocalEndpoints == nil || len(persistedSpoke.LocalEndpoints) != 1 ||
+		persistedSpoke.LocalEndpoints[0] != "192.168.50.3:51820" {
+		t.Errorf("spoke local_endpoints = %#v", persistedSpoke.LocalEndpoints)
+	}
+	if persistedSpoke.RelayPort != 51830 || persistedSpoke.ConnectionMode != "relayed" ||
+		persistedSpoke.RelayHubID != hub2.NodeID {
+		t.Errorf("spoke NAT fields = relay_port %d mode %q hub %q",
+			persistedSpoke.RelayPort, persistedSpoke.ConnectionMode, persistedSpoke.RelayHubID)
+	}
+	if persistedSpoke.HubLatencies[hub1.NodeID] != 45 || persistedSpoke.HubLatencies[hub2.NodeID] != 8 {
+		t.Errorf("spoke hub_latencies = %#v", persistedSpoke.HubLatencies)
+	}
+	if persistedSpoke.RxBytes != 111 || persistedSpoke.TxBytes != 222 || persistedSpoke.LastSeenAt == 0 {
+		t.Errorf("spoke sync stats not persisted: %+v", persistedSpoke)
+	}
+
+	// Reversing measured latencies immediately flips the primary hub.
+	status, data, syncOut = syncNode(spoke.NodeToken, map[string]any{
+		"listen_port": 51820,
+		"hub_latencies": map[string]int64{
+			hub1.NodeID: 5,
+			hub2.NodeID: 60,
+		},
+		"connection_mode": "direct",
+		"relay_hub_id":    "",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("sync spoke reversed = %d %s", status, data)
+	}
+	if len(syncOut.Peers) != 2 || syncOut.Peers[0].NodeID != hub1.NodeID || syncOut.Peers[1].NodeID != hub2.NodeID {
+		t.Fatalf("reversed peer order = %+v, want [hub1,hub2]", syncOut.Peers)
+	}
+	if !contains(syncOut.Peers[0].AllowedIPs, orgA.CIDR) {
+		t.Errorf("new primary hub1 AllowedIPs missing org CIDR %q: %v", orgA.CIDR, syncOut.Peers[0].AllowedIPs)
+	}
+	persistedSpoke, err = env.st.GetNodeByID(env.ctx, spoke.NodeID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(spoke after reverse): %v", err)
+	}
+	if persistedSpoke.ConnectionMode != "direct" || persistedSpoke.RelayHubID != "" ||
+		persistedSpoke.HubLatencies[hub1.NodeID] != 5 || persistedSpoke.HubLatencies[hub2.NodeID] != 60 {
+		t.Errorf("reversed sync fields not persisted: %+v", persistedSpoke)
+	}
+
+	// Invalid connection_mode is rejected on both sync and register.
+	status, data, _ = syncNode(spoke.NodeToken, map[string]any{"connection_mode": "bogus"})
+	if status != http.StatusBadRequest {
+		t.Errorf("sync invalid connection_mode = %d %s, want 400", status, data)
+	}
+	resp, data = env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+		"auth_key":        rawKeyA,
+		"public_key":      wgPublicKey(45),
+		"hostname":        "bad-mode",
+		"connection_mode": "bogus",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("register invalid connection_mode = %d %s, want 400", resp.StatusCode, data)
+	}
+
+	// Without PublicSTUNEndpoint, STUNAddr is advertised; hub sync excludes self.
+	env.cfg.PublicSTUNEndpoint = ""
+	env.cfg.STUNAddr = "127.0.0.1:3478"
+	status, data, hubSync := syncNode(hub1.NodeToken, map[string]any{"listen_port": 51820})
+	if status != http.StatusOK {
+		t.Fatalf("sync hub1 = %d %s", status, data)
+	}
+	if len(hubSync.STUNServers) != 1 || hubSync.STUNServers[0] != "127.0.0.1:3478" {
+		t.Errorf("hub sync stun_servers = %v, want [127.0.0.1:3478]", hubSync.STUNServers)
+	}
+	if len(hubSync.Hubs) != 1 || hubSync.Hubs[0].NodeID != hub2.NodeID {
+		t.Errorf("hub1 sync hubs = %+v, want [hub2]", hubSync.Hubs)
+	}
 }
 
 func TestReviewSecurityFixes(t *testing.T) {

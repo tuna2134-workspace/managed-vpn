@@ -240,7 +240,15 @@ ALTER TABLE nodes ADD COLUMN is_hub INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE nodes ADD COLUMN hub_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL;
 `
 
-var migrations = []string{schemaV1, schemaV2}
+const schemaV3 = `
+ALTER TABLE nodes ADD COLUMN local_endpoints TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE nodes ADD COLUMN relay_port INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN hub_latencies TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE nodes ADD COLUMN connection_mode TEXT NOT NULL DEFAULT 'direct';
+ALTER TABLE nodes ADD COLUMN relay_hub_id TEXT NOT NULL DEFAULT '';
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3}
 
 func (s *Store) migrate(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -331,6 +339,31 @@ func unmarshalStringList(raw string) ([]string, error) {
 	}
 	if out == nil {
 		out = []string{}
+	}
+	return out, nil
+}
+
+func marshalInt64Map(v map[string]int64) (string, error) {
+	if len(v) == 0 {
+		return "{}", nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func unmarshalInt64Map(raw string) (map[string]int64, error) {
+	out := map[string]int64{}
+	if strings.TrimSpace(raw) == "" {
+		return out, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = map[string]int64{}
 	}
 	return out, nil
 }

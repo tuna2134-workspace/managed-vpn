@@ -16,6 +16,8 @@
 | `SESSION_ABSOLUTE_TIMEOUT` | `8h` | セッションの絶対タイムアウト（Go duration 形式）。正の値のみ。`SESSION_IDLE_TIMEOUT` 以上である必要あり |
 | `AUDIT_SALT` | 未設定時は起動時にランダム生成 | 監査ログのセッション相関ハッシュ用ソルト。未設定だと六角文字列 64 文字（32 バイト）を生成。再起動をまたいで監査相関を維持したい場合は固定値を設定 |
 | `STATIC_DIR` | `web/dist` | ビルド済み Web UI（SPA）を配信するディレクトリ。空にすると SPA 配信なし |
+| `STUN_ADDR` | 空 | UDP `MVPN` Probe レスポンダーのリッスンアドレス（例: `:3478`）。空の場合はレスポンダーを起動しない |
+| `PUBLIC_STUN_ENDPOINT` | 空 | クライアントへ広告する STUN/Probe エンドポイント（例: `vpn.example.com:3478`）。設定時は VPN API レスポンスの `stun_servers` に含まれる。未設定時は `STUN_ADDR` が広告される |
 
 バリデーション:
 
@@ -33,8 +35,12 @@ MANAGED_VPN_BASE_URL=https://vpn.example.com \
 MANAGED_VPN_SECURE_COOKIES=true \
 MANAGED_VPN_AUDIT_SALT='replace-with-fixed-random-secret' \
 MANAGED_VPN_STATIC_DIR=/opt/managed-vpn/web/dist \
+MANAGED_VPN_STUN_ADDR=:3478 \
+MANAGED_VPN_PUBLIC_STUN_ENDPOINT=vpn.example.com:3478 \
 ./bin/managed-vpn-server
 ```
+
+`STUN_ADDR` を設定すると、サーバーは UDP で `MVPN` Probe レスポンダーを起動します。`PUBLIC_STUN_ENDPOINT` はクライアントが到達するための広告アドレスです。NAT トラバーサルと Hub リレーの詳細、必要なファイアウォールポートは [nat-and-relay.md](nat-and-relay.md) を参照してください。
 
 サーバーは `SIGINT` / `SIGTERM` で最大 10 秒のグレースフルシャットダウンを行います。HTTP サーバーのタイムアウトは ReadHeader 10s、Read 30s、Write 30s、Idle 120s です。
 
@@ -53,11 +59,14 @@ MANAGED_VPN_STATIC_DIR=/opt/managed-vpn/web/dist \
 | `--hostname` | システムのホスト名 | いいえ | ノードのホスト名。省略時は OS のホスト名を使用 |
 | `--iface` | `wg0` | いいえ | WireGuard インターフェース名 |
 | `--port` | `51820` | いいえ | WireGuard のリッスンポート（UDP） |
-| `--endpoint` | 空 | いいえ | 対向ノードに広告する `host:port`。空の場合、同期時にサーバーが送信元 IP とポートから補完 |
+| `--endpoint` | 空 | いいえ | 対向ノードに広告する `host:port`。空の場合、STUN/Probe で検出した NAT 外側の反射エンドポイントを使用 |
+| `--relay-port` | `--port` + 1（既定 `51821`） | いいえ | Hub として UDP Probe + Hub Relay サーバーを提供するポート（UDP） |
+| `--stun` | 空 | いいえ | STUN/Probe サーバーを明示的に指定（例: `vpn.example.com:3478`）。未指定時はコントロールプレーンから配布される `stun_servers` を使用 |
+| `--direct-timeout` | `15s` | いいえ | 直接の WireGuard ハンドシェイクを待つ時間（Go duration）。超過すると最も近い Hub のリレーへフォールバック |
 | `--state-dir` | `/var/lib/managed-vpn` | いいえ | 秘密鍵・ノードトークン・状態を保存するディレクトリ（鍵ファイルは `0600`） |
 | `--sync-interval` | `5s` | いいえ | コントロールプレーンへの同期間隔（Go duration） |
 
-内部的に MTU は `1420`（`DefaultMTU`）を使用します。
+内部的に MTU は `1420`（`DefaultMTU`）を使用します。NAT トラバーサル、Hub のレイテンシ計測、リレー動作の詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。
 
 ### `vpnclient down`
 
@@ -177,7 +186,7 @@ MANAGED_VPN_STATIC_DIR=/opt/managed-vpn/web/dist \
 
 | メソッド | パス | 必要権限 | 説明 |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/orgs/{orgId}/nodes` | 組織 `member` 以上 | ノード一覧 `{ "nodes": [...] }` |
+| `GET` | `/api/v1/orgs/{orgId}/nodes` | 組織 `member` 以上 | ノード一覧 `{ "nodes": [...] }`。各ノードには Schema v3 の `local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id` も含まれる |
 | `PATCH` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | 本体 `{ "name"?, "authorized"?, "tags"?, "allowed_ips"? }`。Hub-Spoke 拡張で `is_hub`（bool）と `hub_node_id`（文字列、`""` で固定解除）も受け付ける。返却値は更新後のノード |
 | `DELETE` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | ノード削除。`204` |
 
@@ -204,10 +213,36 @@ Hub-Spoke 拡張の入力検証（SPEC Section 6）:
 
 | メソッド | パス | 説明 |
 | --- | --- | --- |
-| `POST` | `/api/v1/vpn/register` | 本体 `{ "auth_key", "public_key", "hostname", "listen_port", "endpoint" }`。事前認証キーでノードを登録し、`201 { "node_id", "node_token", "mesh_ip", "org_cidr", "dns_domain", "peers": [...] }`。Hub-Spoke 拡張で `"topology_mode"` と `"is_hub"` も含む |
-| `POST` | `/api/v1/vpn/sync` | `Authorization: Bearer <node_token>`、本体 `{ "endpoint", "listen_port", "rx_bytes", "tx_bytes" }`。`200 { "node_id", "mesh_ip", "org_cidr", "authorized", "peers": [...] }`。Hub-Spoke 拡張で `"topology_mode"` と `"is_hub"` も含む |
+| `POST` | `/api/v1/vpn/register` | 事前認証キーでノードを登録。リクエストは `auth_key`、`public_key`、`hostname`、`listen_port`、`endpoint` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id` を任意で受け付ける。`201 { "node_id", "node_token", "mesh_ip", "org_cidr", "dns_domain", "topology_mode", "is_hub", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
+| `POST` | `/api/v1/vpn/sync` | `Authorization: Bearer <node_token>`。リクエストは `endpoint`、`listen_port`、`rx_bytes`、`tx_bytes` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id` を任意で受け付ける。`200 { "node_id", "mesh_ip", "org_cidr", "authorized", "topology_mode", "is_hub", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
 
-ピア要素の形式:
+NAT トラバーサル / リレー関連フィールド:
+
+| フィールド | 方向 | 型 | 説明 |
+| --- | --- | --- | --- |
+| `local_endpoints` | リクエスト / `PeerConfig` | `[]string` | LAN 内の候補 `ip:port` 一覧 |
+| `relay_port` | リクエスト / `PeerConfig` | `int` | Hub として UDP Probe + Relay サーバーを提供するポート（既定は `listen_port + 1`、0 は無効） |
+| `hub_latencies` | リクエスト | `map[string]int64` | Hub ノード ID → 計測した中央値 RTT（ミリ秒） |
+| `connection_mode` | リクエスト | `string` | `"direct"` / `"relayed"` / `"hub"`。未指定時は `"direct"`、それ以外の値は `400` |
+| `relay_hub_id` | リクエスト | `string` | リレーに使用中の Hub ノード ID（未使用時は空文字） |
+| `stun_servers` | レスポンス | `[]string` | 設定されている STUN/Probe エンドポイント一覧（`PUBLIC_STUN_ENDPOINT`、未設定時は `STUN_ADDR`） |
+| `hubs` | レスポンス | `[]HubInfo` | 同一組織内の承認済み Hub（自身を除く）一覧。`mesh` モードでも返却される。未承認ノードには空配列 |
+| `is_hub` | `PeerConfig` | `bool` | ピアが Hub かどうか |
+| `local_endpoints` | `PeerConfig` | `[]string` | ピアの LAN 内候補 `ip:port` 一覧 |
+
+`HubInfo` の形式:
+
+```json
+{
+  "node_id": "...",
+  "name": "hub-tokyo",
+  "public_key": "<base64>",
+  "endpoint": "203.0.113.10:51820",
+  "relay_port": 51821
+}
+```
+
+ピア要素（`PeerConfig`）の形式:
 
 ```json
 {
@@ -217,11 +252,14 @@ Hub-Spoke 拡張の入力検証（SPEC Section 6）:
   "mesh_ip": "100.64.1.3",
   "endpoint": "203.0.113.10:51820",
   "allowed_ips": ["100.64.1.0/24"],
-  "persistent_keepalive_sec": 25
+  "persistent_keepalive_sec": 25,
+  "local_endpoints": ["192.168.1.20:51820"],
+  "relay_port": 0,
+  "is_hub": false
 }
 ```
 
-`/api/v1/vpn/sync` でノードが未承認（`authorized = false`）の場合、ピア一覧は空配列 `[]` が返ります。`mesh` モードでは承認済みの他ノードがピアになり、`hub-spoke` モードでは [hub-spoke.md](hub-spoke.md) に記載した Hub/Spoke のピア計算ルールに従います。
+`/api/v1/vpn/sync` でノードが未承認（`authorized = false`）の場合、ピア一覧は空配列 `[]` が返ります。`mesh` モードでは承認済みの他ノードがピアになり、`hub-spoke` モードでは [hub-spoke.md](hub-spoke.md) に記載した Hub/Spoke のピア計算ルールに従います。`hub-spoke` モードで未固定 Spoke のプライマリ Hub は、送信された `hub_latencies` を基に最小レイテンシの Hub が自動選択されます。NAT 越えの動作とリレーの詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。
 
 ### 監査ログの主なイベント
 

@@ -44,6 +44,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if cfg.STUNAddr != "" {
+		addr, err := api.StartProbeServer(ctx, cfg.STUNAddr)
+		if err != nil {
+			log.Fatalf("server: start STUN/probe server: %v", err)
+		}
+		log.Printf("managed-vpn STUN/probe server listening on UDP %s", addr.String())
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
 		log.Printf("managed-vpn server listening on %s", cfg.ListenAddr)

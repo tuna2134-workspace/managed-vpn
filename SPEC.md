@@ -149,3 +149,53 @@ When `org.TopologyMode == "hub-spoke"`:
 ### VPN Client Hub Forwarding
 - `LinkManager` adds `EnableIPForwarding() error` (Linux implementation writes `"1"` to `/proc/sys/net/ipv4/ip_forward`).
 - When `SyncResponse.IsHub` (or `RegisterResponse.IsHub`) is `true`, `Daemon` calls `EnableIPForwarding()` (logging a warning if non-fatal/read-only `/proc`).
+
+
+## 7. NAT Traversal (UDP Hole Punching) & Latency-Based Hub Relay (Schema v3)
+
+### Wire Protocol (MVPN UDP Protocol — used by STUN/Probe & Hub Relay)
+All control/relay UDP packets start with the 4-byte ASCII magic `"MVPN"` followed by a 1-byte type:
+- `0x01` **Probe Request**: `"MVPN" (4B) | 0x01 (1B) | nonce (8B)` (13 bytes total)
+- `0x02` **Probe Response**: `"MVPN" (4B) | 0x02 (1B) | nonce (8B) | addrLen (1B) | observedUDPAddr (UTF-8 string, e.g. "203.0.113.5:51820")`
+- `0x03` **Relay Register**: `"MVPN" (4B) | 0x03 (1B) | senderPubKey (32B)` (37 bytes total)
+- `0x04` **Relay Forward**: `"MVPN" (4B) | 0x04 (1B) | peerPubKey (32B) | wireguardPayload (variable)`
+  - Client -> Hub: `peerPubKey` is destination peer's 32-byte WireGuard public key.
+  - Hub -> Destination: Hub rewrites `peerPubKey` to sender's 32-byte WireGuard public key and forwards `wireguardPayload` to destination's registered UDP address.
+  - End-to-end WireGuard encryption is preserved; the Hub only forwards opaque encrypted WireGuard datagrams.
+
+### Database Schema v3 Migration (`internal/store/db.go`)
+Add to `nodes`:
+- `local_endpoints TEXT NOT NULL DEFAULT '[]'` (JSON array of LAN `ip:port` strings)
+- `relay_port INTEGER NOT NULL DEFAULT 0` (UDP port where this node serves Probe + Relay when `is_hub = 1`)
+- `hub_latencies TEXT NOT NULL DEFAULT '{}'` (JSON object `map[hubNodeID]int64` in milliseconds)
+- `connection_mode TEXT NOT NULL DEFAULT 'direct'` (`"direct"`, `"relayed"`, or `"hub"`)
+- `relay_hub_id TEXT NOT NULL DEFAULT ''` (ID of Hub currently used as relay, if any)
+
+### Control Plane Config & API Extensions
+- `internal/config/config.go`:
+  - `STUNAddr` (`MANAGED_VPN_STUN_ADDR` / `STUN_ADDR`, default `""`, e.g. `":3478"`).
+  - `PublicSTUNEndpoint` (`MANAGED_VPN_PUBLIC_STUN_ENDPOINT` / `PUBLIC_STUN_ENDPOINT`, default `""`, e.g. `"vpn.example.com:3478"` — advertised to clients if set).
+- `cmd/server/main.go`: if `cfg.STUNAddr != ""`, starts the UDP `MVPN` Probe responder on `cfg.STUNAddr`.
+- `POST /api/v1/vpn/register` & `POST /api/v1/vpn/sync`:
+  - Request additionally accepts: `local_endpoints []string`, `relay_port int`, `hub_latencies map[string]int64`, `connection_mode string`, `relay_hub_id string`.
+  - `PeerConfig` additionally includes: `local_endpoints []string`, `relay_port int`, `is_hub bool`.
+  - Response additionally includes:
+    - `stun_servers []string` (configured STUN/probe endpoints)
+    - `hubs []HubInfo` (`node_id`, `name`, `public_key`, `endpoint`, `relay_port`) — all authorized Hubs in the same organization (excluding self), so every node can measure RTT latency to Hubs and pick the nearest Hub as a relay fallback even in `mesh` mode!
+- **Latency-aware Hub Selection (`internal/store/vpn.go`)**:
+  - In `hubSpokeUnpinnedSpokePeers`, sort authorized hubs by `self.HubLatencies[hub.ID]` ascending (hubs with a measured latency `> 0` first, lowest RTT first; unmeasured hubs after, tie-broken by `created_at, id`). Thus the nearest (lowest-latency) Hub automatically becomes the primary hub carrying `org.CIDR`!
+
+### VPN Client NAT Traversal & Relay Fallback (`internal/vpn`)
+1. **Reflexive Endpoint Discovery (`internal/vpn/nat.go`)**:
+   - Before binding WireGuard on `listen_port`, sends `MVPN` Probe Requests from `:listen_port` to configured STUN/probe servers to discover the NAT-mapped external `ip:port` (if `--endpoint` is not manually set).
+   - Enumerates non-loopback local interface IPs (`CollectLocalEndpoints(listenPort)`).
+2. **Hub Latency Probing (`internal/vpn/nat.go`)**:
+   - Periodically probes all authorized Hubs (`hub.Endpoint` host + `hub.RelayPort`, 3 probes per hub, median RTT in ms) and sorts hubs by ascending latency.
+3. **UDP Hole Punching (`internal/vpn/punch.go`)**:
+   - Extends `WGManager` with `PeerHandshakes(iface string) (map[string]time.Time, error)` via `wgctrl.Client.Device(iface)`.
+   - For each peer without a fresh WireGuard handshake, cycles through candidate endpoints (`local_endpoints`, then reflexive `endpoint`) and triggers WireGuard kernel handshakes from `listen_port` by sending a tiny UDP packet to `peer.MeshIP:51820`.
+   - If direct handshake does not succeed within `DirectTimeout` (default 15s) and at least one Hub with `relay_port > 0` is available, automatically falls back to **Relayed mode** via the **lowest-latency Hub**.
+   - Periodically (every 60s) retries direct hole punching to upgrade back to direct when possible.
+4. **Hub Relay Server & Client (`internal/vpn/relay.go`)**:
+   - When `is_hub == true`, `Daemon` automatically starts `RelayServer` on `relay_port` (default `listen_port + 1`). When demoted (`is_hub == false`), stops `RelayServer`.
+   - `RelayClient` registers the node's WireGuard public key with the nearest Hub's `RelayServer` and creates a local `127.0.0.1:<proxyPort>` UDP forwarder per relayed peer so `wgctrl` simply sets that peer's `Endpoint` to `127.0.0.1:<proxyPort>`!
