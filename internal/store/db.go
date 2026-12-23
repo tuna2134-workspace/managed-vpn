@@ -248,7 +248,13 @@ ALTER TABLE nodes ADD COLUMN connection_mode TEXT NOT NULL DEFAULT 'direct';
 ALTER TABLE nodes ADD COLUMN relay_hub_id TEXT NOT NULL DEFAULT '';
 `
 
-var migrations = []string{schemaV1, schemaV2, schemaV3}
+const schemaV4 = `
+ALTER TABLE nodes ADD COLUMN dns_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN dns_resolvers TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE nodes ADD COLUMN interface_ips TEXT NOT NULL DEFAULT '{}';
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4}
 
 func (s *Store) migrate(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -364,6 +370,31 @@ func unmarshalInt64Map(raw string) (map[string]int64, error) {
 	}
 	if out == nil {
 		out = map[string]int64{}
+	}
+	return out, nil
+}
+
+func marshalStringListMap(v map[string][]string) (string, error) {
+	if len(v) == 0 {
+		return "{}", nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func unmarshalStringListMap(raw string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if strings.TrimSpace(raw) == "" {
+		return out, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = map[string][]string{}
 	}
 	return out, nil
 }

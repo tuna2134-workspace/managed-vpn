@@ -10,6 +10,7 @@ import {
   Spinner,
   Table,
   Text,
+  Textarea,
   VStack,
 } from "@chakra-ui/react";
 import { Plus, Trash2 } from "lucide-react";
@@ -17,6 +18,7 @@ import { api, ApiError, type VPNNode } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import {
   AppDialog,
+  CheckboxField,
   ConfirmDialog,
   CopyButton,
   ErrorBox,
@@ -67,6 +69,224 @@ function connectionBadge(
     };
   }
   return { label: "Direct", colorPalette: "green" };
+}
+
+function sanitizeDnsLabel(value: string): string {
+  const sanitized = Array.from(value.toLowerCase())
+    .map((char) => (/^[a-z0-9-]$/.test(char) ? char : "-"))
+    .join("");
+  return sanitized.replace(/^-+|-+$/g, "").slice(0, 63).replace(/-+$/g, "");
+}
+
+interface DnsRecord {
+  name: string;
+  shortName: string;
+  value: string;
+}
+
+function buildDnsRecords(node: VPNNode, dnsDomain: string): DnsRecord[] {
+  const domain = dnsDomain.trim().replace(/^\.+|\.+$/g, "");
+  const nodeLabel =
+    sanitizeDnsLabel(node.name || node.hostname || node.id) || node.id;
+  const suffix = domain ? `.${domain}` : "";
+  const records: DnsRecord[] = [
+    {
+      name: `${nodeLabel}${suffix}`,
+      shortName: nodeLabel,
+      value: node.mesh_ip,
+    },
+  ];
+
+  const interfaceIps = node.interface_ips ?? {};
+  for (const ifname of Object.keys(interfaceIps).sort()) {
+    const ips = (interfaceIps[ifname] ?? []).filter(
+      (ip) => typeof ip === "string" && ip.trim() !== "",
+    );
+    if (ips.length === 0) {
+      continue;
+    }
+    const ifLabel = sanitizeDnsLabel(ifname);
+    if (!ifLabel) {
+      continue;
+    }
+    records.push({
+      name: `${ifLabel}.${nodeLabel}${suffix}`,
+      shortName: `${ifLabel}.${nodeLabel}`,
+      value: ips.join(", "),
+    });
+  }
+  return records;
+}
+
+function DnsSettingsDialog({
+  open,
+  onOpenChange,
+  node,
+  orgId,
+  dnsDomain,
+  onSaved,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  node: VPNNode | null;
+  orgId: string | null;
+  dnsDomain: string;
+  onSaved: () => Promise<void>;
+}) {
+  const [dnsEnabled, setDnsEnabled] = useState(false);
+  const [resolversText, setResolversText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open || !node) {
+      return;
+    }
+    setDnsEnabled(Boolean(node.dns_enabled));
+    setResolversText((node.dns_resolvers ?? []).join("\n"));
+    setError("");
+  }, [open, node]);
+
+  const records = node ? buildDnsRecords(node, dnsDomain) : [];
+
+  async function handleSave() {
+    if (!orgId || !node) {
+      return;
+    }
+    const dnsResolvers = resolversText
+      .split(/[\s,]+/)
+      .map((value) => value.trim())
+      .filter(Boolean);
+    setSaving(true);
+    setError("");
+    try {
+      await api.updateNode(orgId, node.id, {
+        dns_enabled: dnsEnabled,
+        dns_resolvers: dnsResolvers,
+      });
+      await onSaved();
+      onOpenChange(false);
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to update DNS settings.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <AppDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`DNS Settings — ${node?.name || node?.hostname || "machine"}`}
+    >
+      <VStack gap="4" align="stretch">
+        <ErrorBox>{error}</ErrorBox>
+
+        <CheckboxField
+          label="Enable DNS Resolver"
+          checked={dnsEnabled}
+          onChange={setDnsEnabled}
+        />
+        <Text fontSize="xs" color="fg.muted" mt="-2">
+          The resolver is opt-in and runs only for this client when enabled.
+        </Text>
+
+        <Box>
+          <Text fontSize="sm" fontWeight="medium" mb="1.5">
+            Upstream DNS Resolvers
+          </Text>
+          <Textarea
+            value={resolversText}
+            onChange={(event) => setResolversText(event.target.value)}
+            placeholder={"1.1.1.1:53\n8.8.8.8:53"}
+            fontFamily="mono"
+            fontSize="sm"
+            rows={3}
+          />
+          <Text fontSize="xs" color="fg.muted" mt="1.5">
+            One per line or comma-separated (e.g. `1.1.1.1:53`, `8.8.8.8:53`).
+            Bare IPs use port 53. Each client can have its own upstream
+            resolvers for queries outside the managed zone.
+          </Text>
+        </Box>
+
+        <Box
+          borderWidth="1px"
+          borderColor="orange.200"
+          bg="orange.50"
+          color="orange.800"
+          px="3"
+          py="2"
+          borderRadius="md"
+          fontSize="xs"
+        >
+          The client never edits /etc/resolv.conf automatically.
+        </Box>
+
+        <Box>
+          <Text fontSize="sm" fontWeight="medium" mb="1.5">
+            Forward-resolvable DNS names
+          </Text>
+          {records.length === 0 ? (
+            <Text fontSize="xs" color="fg.muted">
+              No DNS records available for this node.
+            </Text>
+          ) : (
+            <VStack
+              align="stretch"
+              gap="0"
+              borderWidth="1px"
+              borderColor="border.subtle"
+              borderRadius="md"
+              overflow="hidden"
+            >
+              {records.map((record) => (
+                <Box
+                  key={`${record.name}-${record.value}`}
+                  px="3"
+                  py="2"
+                  borderBottomWidth="1px"
+                  borderColor="border.subtle"
+                  _last={{ borderBottomWidth: "0" }}
+                >
+                  <Text fontSize="xs" fontFamily="mono" wordBreak="break-all">
+                    {record.name} <Text as="span" color="fg.muted">→</Text>{" "}
+                    {record.value}
+                  </Text>
+                  <Text fontSize="xs" color="fg.muted" fontFamily="mono">
+                    short: {record.shortName}
+                  </Text>
+                </Box>
+              ))}
+            </VStack>
+          )}
+        </Box>
+
+        <Flex justify="flex-end" gap="2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={saving}
+            onClick={() => onOpenChange(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            colorPalette="blue"
+            loading={saving}
+            onClick={() => void handleSave()}
+          >
+            Save
+          </Button>
+        </Flex>
+      </VStack>
+    </AppDialog>
+  );
 }
 
 function AddMachineDialog({
@@ -216,6 +436,7 @@ export function MachinesPage() {
   const [busyHubId, setBusyHubId] = useState<string | null>(null);
   const [topologyBusy, setTopologyBusy] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [dnsNode, setDnsNode] = useState<VPNNode | null>(null);
   const [nodeToDelete, setNodeToDelete] = useState<VPNNode | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -677,7 +898,23 @@ export function MachinesPage() {
                       </Badge>
                     </Table.Cell>
                     <Table.Cell textAlign="end">
-                      <Flex justify="flex-end" gap="2">
+                      <Flex justify="flex-end" gap="2" wrap="wrap">
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          gap="1.5"
+                          colorPalette={node.dns_enabled ? "green" : undefined}
+                          onClick={() => setDnsNode(node)}
+                        >
+                          <Box
+                            w="6px"
+                            h="6px"
+                            borderRadius="full"
+                            bg={node.dns_enabled ? "green.500" : "gray.300"}
+                            flexShrink={0}
+                          />
+                          DNS
+                        </Button>
                         <Button
                           size="xs"
                           variant="outline"
@@ -719,6 +956,19 @@ export function MachinesPage() {
         open={addOpen}
         onOpenChange={setAddOpen}
         orgId={orgId}
+      />
+
+      <DnsSettingsDialog
+        open={dnsNode !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDnsNode(null);
+          }
+        }}
+        node={dnsNode}
+        orgId={orgId}
+        dnsDomain={activeOrg?.dns_domain ?? ""}
+        onSaved={loadNodes}
       />
 
       <ConfirmDialog

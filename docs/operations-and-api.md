@@ -63,10 +63,13 @@ MANAGED_VPN_PUBLIC_STUN_ENDPOINT=vpn.example.com:3478 \
 | `--relay-port` | `--port` + 1（既定 `51821`） | いいえ | Hub として UDP Probe + Hub Relay サーバーを提供するポート（UDP） |
 | `--stun` | 空 | いいえ | STUN/Probe サーバーを明示的に指定（例: `vpn.example.com:3478`）。未指定時はコントロールプレーンから配布される `stun_servers` を使用 |
 | `--direct-timeout` | `15s` | いいえ | 直接の WireGuard ハンドシェイクを待つ時間（Go duration）。超過すると最も近い Hub のリレーへフォールバック |
+| `--dns` | `false` | いいえ | このクライアントのローカル DNS リゾルバーを明示的に有効化（オプトイン） |
+| `--dns-addr` | 空 | いいえ | DNS リゾルバーのリッスンアドレス。空かつ DNS 有効時は `net.JoinHostPort(meshIP, "53")` |
+| `--dns-upstream` | 空 | いいえ | カンマ区切りの上流 DNS リゾルバー。指定時はコントロールプレーンの `dns_resolvers` を上書き |
 | `--state-dir` | `/var/lib/managed-vpn` | いいえ | 秘密鍵・ノードトークン・状態を保存するディレクトリ（鍵ファイルは `0600`） |
 | `--sync-interval` | `5s` | いいえ | コントロールプレーンへの同期間隔（Go duration） |
 
-内部的に MTU は `1420`（`DefaultMTU`）を使用します。NAT トラバーサル、Hub のレイテンシ計測、リレー動作の詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。
+内部的に MTU は `1420`（`DefaultMTU`）を使用します。NAT トラバーサル、Hub のレイテンシ計測、リレー動作の詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。オプトイン方式の DNS リゾルバー（`/etc/resolv.conf` を自動変更しないポリシー、正引き命名規則、上流リゾルバー設定）は [dns.md](dns.md) を参照してください。
 
 ### `vpnclient down`
 
@@ -186,9 +189,15 @@ MANAGED_VPN_PUBLIC_STUN_ENDPOINT=vpn.example.com:3478 \
 
 | メソッド | パス | 必要権限 | 説明 |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/orgs/{orgId}/nodes` | 組織 `member` 以上 | ノード一覧 `{ "nodes": [...] }`。各ノードには Schema v3 の `local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id` も含まれる |
-| `PATCH` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | 本体 `{ "name"?, "authorized"?, "tags"?, "allowed_ips"? }`。Hub-Spoke 拡張で `is_hub`（bool）と `hub_node_id`（文字列、`""` で固定解除）も受け付ける。返却値は更新後のノード |
+| `GET` | `/api/v1/orgs/{orgId}/nodes` | 組織 `member` 以上 | ノード一覧 `{ "nodes": [...] }`。各ノードには Schema v3 の `local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id` と、Schema v4 の `dns_enabled`、`dns_resolvers`、`interface_ips` も含まれる |
+| `PATCH` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | 本体 `{ "name"?, "authorized"?, "tags"?, "allowed_ips"? }`。Hub-Spoke 拡張で `is_hub`（bool）と `hub_node_id`（文字列、`""` で固定解除）、DNS 拡張で `dns_enabled`（bool）と `dns_resolvers`（`[]string`）も受け付ける。返却値は更新後のノード |
 | `DELETE` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | ノード削除。`204` |
+
+DNS 拡張の入力検証（SPEC Section 8）:
+
+- `dns_resolvers` の各エントリは有効な IP アドレスまたは `ip:port` であること。裸の IP は `net.JoinHostPort(ip, "53")` によりポート `53` に正規化される。
+- 不正なエントリが含まれる場合は `400 Bad Request` を返す。
+- `dns_enabled` と `dns_resolvers` は部分更新可能。DNS リゾルバーのオプトイン設計、正引き命名規則、利用例は [dns.md](dns.md) を参照。
 
 Hub-Spoke 拡張の入力検証（SPEC Section 6）:
 
@@ -213,8 +222,8 @@ Hub-Spoke 拡張の入力検証（SPEC Section 6）:
 
 | メソッド | パス | 説明 |
 | --- | --- | --- |
-| `POST` | `/api/v1/vpn/register` | 事前認証キーでノードを登録。リクエストは `auth_key`、`public_key`、`hostname`、`listen_port`、`endpoint` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id` を任意で受け付ける。`201 { "node_id", "node_token", "mesh_ip", "org_cidr", "dns_domain", "topology_mode", "is_hub", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
-| `POST` | `/api/v1/vpn/sync` | `Authorization: Bearer <node_token>`。リクエストは `endpoint`、`listen_port`、`rx_bytes`、`tx_bytes` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id` を任意で受け付ける。`200 { "node_id", "mesh_ip", "org_cidr", "authorized", "topology_mode", "is_hub", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
+| `POST` | `/api/v1/vpn/register` | 事前認証キーでノードを登録。リクエストは `auth_key`、`public_key`、`hostname`、`listen_port`、`endpoint` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id`、`interface_ips` を任意で受け付ける。`201 { "node_id", "node_token", "mesh_ip", "org_cidr", "dns_domain", "dns_enabled", "dns_resolvers", "dns_records", "topology_mode", "is_hub", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
+| `POST` | `/api/v1/vpn/sync` | `Authorization: Bearer <node_token>`。リクエストは `endpoint`、`listen_port`、`rx_bytes`、`tx_bytes` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id`、`interface_ips` を任意で受け付ける。`200 { "node_id", "mesh_ip", "org_cidr", "authorized", "topology_mode", "is_hub", "dns_domain", "dns_enabled", "dns_resolvers", "dns_records", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
 
 NAT トラバーサル / リレー関連フィールド:
 
@@ -229,6 +238,30 @@ NAT トラバーサル / リレー関連フィールド:
 | `hubs` | レスポンス | `[]HubInfo` | 同一組織内の承認済み Hub（自身を除く）一覧。`mesh` モードでも返却される。未承認ノードには空配列 |
 | `is_hub` | `PeerConfig` | `bool` | ピアが Hub かどうか |
 | `local_endpoints` | `PeerConfig` | `[]string` | ピアの LAN 内候補 `ip:port` 一覧 |
+
+DNS 関連フィールド（SPEC Section 8）:
+
+| フィールド | 方向 | 型 | 説明 |
+| --- | --- | --- | --- |
+| `interface_ips` | リクエスト（register/sync） / ノード一覧 / `DNSNodeRecord` | `map[string][]string` | ノードが収集した非ループバックインターフェース名 → IP アドレス一覧（例: `{"wg0": ["100.64.1.2"], "eth0": ["192.168.1.20"]}`） |
+| `dns_domain` | レスポンス | `string` | 組織の DNS ドメイン（例: `"default.mesh"`） |
+| `dns_enabled` | ノード更新リクエスト / レスポンス / ノード一覧 | `bool` | このノードの DNS リゾルバーが有効かどうか（既定 `false`） |
+| `dns_resolvers` | ノード更新リクエスト / レスポンス / ノード一覧 | `[]string` | このノードの上流 DNS リゾルバー一覧（`ip:port` 形式） |
+| `dns_records` | レスポンス | `[]DNSNodeRecord` | 同一組織内の承認済みノード（自分自身を含む）の正引きレコード。未承認ノードには空配列 `[]` |
+
+`DNSNodeRecord` の形式:
+
+```json
+{
+  "node_id": "...",
+  "name": "node1",
+  "mesh_ip": "100.64.1.2",
+  "interface_ips": {
+    "wg0": ["100.64.1.2"],
+    "eth0": ["192.168.1.20"]
+  }
+}
+```
 
 `HubInfo` の形式:
 
@@ -259,7 +292,7 @@ NAT トラバーサル / リレー関連フィールド:
 }
 ```
 
-`/api/v1/vpn/sync` でノードが未承認（`authorized = false`）の場合、ピア一覧は空配列 `[]` が返ります。`mesh` モードでは承認済みの他ノードがピアになり、`hub-spoke` モードでは [hub-spoke.md](hub-spoke.md) に記載した Hub/Spoke のピア計算ルールに従います。`hub-spoke` モードで未固定 Spoke のプライマリ Hub は、送信された `hub_latencies` を基に最小レイテンシの Hub が自動選択されます。NAT 越えの動作とリレーの詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。
+`/api/v1/vpn/sync` でノードが未承認（`authorized = false`）の場合、ピア一覧は空配列 `[]` が返ります。`mesh` モードでは承認済みの他ノードがピアになり、`hub-spoke` モードでは [hub-spoke.md](hub-spoke.md) に記載した Hub/Spoke のピア計算ルールに従います。`hub-spoke` モードで未固定 Spoke のプライマリ Hub は、送信された `hub_latencies` を基に最小レイテンシの Hub が自動選択されます。NAT 越えの動作とリレーの詳細は [nat-and-relay.md](nat-and-relay.md) を、DNS リゾルバーと正引きの詳細は [dns.md](dns.md) を参照してください。
 
 ### 監査ログの主なイベント
 

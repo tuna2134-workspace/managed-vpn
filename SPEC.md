@@ -199,3 +199,42 @@ Add to `nodes`:
 4. **Hub Relay Server & Client (`internal/vpn/relay.go`)**:
    - When `is_hub == true`, `Daemon` automatically starts `RelayServer` on `relay_port` (default `listen_port + 1`). When demoted (`is_hub == false`), stops `RelayServer`.
    - `RelayClient` registers the node's WireGuard public key with the nearest Hub's `RelayServer` and creates a local `127.0.0.1:<proxyPort>` UDP forwarder per relayed peer so `wgctrl` simply sets that peer's `Endpoint` to `127.0.0.1:<proxyPort>`!
+
+
+## 8. Opt-In Per-Client DNS Resolver & Per-Interface Forward Lookup (Schema v4)
+
+### Design Principles
+- **Opt-In Only**: A VPN client runs the local DNS resolver ONLY when DNS is explicitly enabled for that client (via per-node `dns_enabled: true` from the control plane OR `--dns` CLI flag on `vpnclient up`). Default is disabled (`false`).
+- **Never Edit `/etc/resolv.conf`**: `vpnclient` MUST NEVER write to, modify, replace, or touch `/etc/resolv.conf` or `systemd-resolved` configuration. Users query the resolver address directly (e.g. `dig @<mesh_ip> eth0.node1.default.mesh`) or configure their own OS/application resolver manually.
+- **Per-Interface Forward Lookup (正引き)**:
+  - Every node collects its active non-loopback network interfaces and their IPs (`interface_ips: map[ifname][]ip`, including `wg0` and physical/virtual NICs like `eth0`, `enp0s3`, etc.) and reports them to the control plane.
+  - Authorized nodes in the same organization can be resolved by:
+    - `<sanitized-node-name>.<dns_domain>.` (and short `<sanitized-node-name>.`) -> `A`/`AAAA` for `mesh_ip`
+    - `<sanitized-ifname>.<sanitized-node-name>.<dns_domain>.` (and short `<sanitized-ifname>.<sanitized-node-name>.`) -> `A`/`AAAA` for that interface's IP(s)
+  - Label sanitization: lowercase ASCII `[a-z0-9-]`, non-matching runes replaced with `-`, trimmed of leading/trailing `-`, max 63 chars.
+- **Per-Client Upstream DNS Resolvers**:
+  - Each client/node can specify its own upstream DNS resolvers (`dns_resolvers: []string`, e.g. `["1.1.1.1:53", "8.8.8.8:53"]`, bare IPs normalized to port `53`) via Control Plane API/UI or CLI `--dns-upstream`.
+  - Queries outside the managed zone are forwarded over UDP to that client's configured upstream resolvers in order (with failover). If no upstream resolvers are configured, return `REFUSED`.
+
+### Database Schema v4 Migration (`internal/store/db.go`)
+Add to `nodes`:
+- `dns_enabled INTEGER NOT NULL DEFAULT 0`
+- `dns_resolvers TEXT NOT NULL DEFAULT '[]'` (JSON array of `ip:port` strings)
+- `interface_ips TEXT NOT NULL DEFAULT '{}'` (JSON object `map[string][]string`)
+
+### Control Plane API Extensions
+- `PATCH /api/v1/orgs/{orgId}/nodes/{nodeId}`: additionally accepts `dns_enabled *bool` and `dns_resolvers *[]string` (each entry validated as a valid IP or `ip:port`; bare IP normalized to `net.JoinHostPort(ip, "53")`; invalid entries return `400 Bad Request`).
+- `POST /api/v1/vpn/register` & `POST /api/v1/vpn/sync`:
+  - Request additionally accepts `interface_ips map[string][]string`.
+  - Response additionally includes:
+    - `dns_domain string` (org's DNS domain, e.g. `"default.mesh"`)
+    - `dns_enabled bool` (this node's `dns_enabled`)
+    - `dns_resolvers []string` (this node's configured upstream DNS resolvers)
+    - `dns_records []DNSNodeRecord` (`{ "node_id", "name", "mesh_ip", "interface_ips" }`) for all authorized nodes in the same organization (including self); empty `[]` if requesting node is unauthorized.
+
+### VPN Client Flags & Runtime (`internal/vpn/dns.go`, `cmd/vpnclient/main.go`)
+- `vpnclient up` flags:
+  - `--dns` (bool, default `false`): explicitly enable local DNS resolver on this client.
+  - `--dns-addr` (string, default `""`): listen address for DNS resolver; when empty and DNS is enabled, defaults to `net.JoinHostPort(meshIP, "53")`.
+  - `--dns-upstream` (string, default `""`): comma-separated upstream DNS resolvers overriding control-plane `dns_resolvers` if set.
+- Uses `golang.org/x/net/dns/dnsmessage` (already in `go.mod`) — zero new external dependencies.

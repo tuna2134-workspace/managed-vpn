@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
@@ -38,6 +39,9 @@ type DaemonConfig struct {
 	RelayPort     int
 	STUNServers   []string
 	DirectTimeout time.Duration
+	DNSEnabled    bool
+	DNSAddr       string
+	DNSResolvers  []string
 }
 
 // Daemon reconciles the local WireGuard interface and routes with the control
@@ -73,6 +77,8 @@ type Daemon struct {
 	puncher         *HolePuncher
 	connectionMode  string
 	relayHubID      string
+	dnsMu           sync.Mutex
+	dnsResolver     *DNSResolver
 }
 
 // NewDaemon creates a Daemon with the given dependencies and config.
@@ -110,6 +116,9 @@ func withDaemonDefaults(cfg DaemonConfig) DaemonConfig {
 	}
 	if cfg.STUNServers != nil {
 		cfg.STUNServers = append([]string(nil), cfg.STUNServers...)
+	}
+	if cfg.DNSResolvers != nil {
+		cfg.DNSResolvers = append([]string(nil), cfg.DNSResolvers...)
 	}
 	return cfg
 }
@@ -223,6 +232,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 
 	var registerPeers []PeerConfig
+	var registerResp *RegisterResponse
 	if state == nil {
 		if strings.TrimSpace(cfg.AuthKey) == "" {
 			return fmt.Errorf("auth key is required for initial registration")
@@ -240,6 +250,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			ListenPort:     cfg.ListenPort,
 			Endpoint:       d.effectiveEndpoint(),
 			LocalEndpoints: append([]string(nil), d.localEndpoints...),
+			InterfaceIPs:   CollectInterfaceIPs(),
 			RelayPort:      cfg.RelayPort,
 			HubLatencies:   copyLatencies(d.hubLatencies),
 			ConnectionMode: d.connectionMode,
@@ -262,6 +273,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 			MeshIP:       resp.MeshIP,
 			OrgCIDR:      resp.OrgCIDR,
 			DNSDomain:    resp.DNSDomain,
+			DNSEnabled:   resp.DNSEnabled,
+			DNSResolvers: append([]string(nil), resp.DNSResolvers...),
 			TopologyMode: resp.TopologyMode,
 			IsHub:        resp.IsHub,
 		}
@@ -269,6 +282,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			return fmt.Errorf("save state: %w", err)
 		}
 		registerPeers = resp.Peers
+		registerResp = resp
 		d.ensureIPForwarding(resp.IsHub)
 	}
 	d.state = state
@@ -295,6 +309,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 	if err := d.Links.SetUp(cfg.Interface); err != nil {
 		return fmt.Errorf("set link up: %w", err)
+	}
+
+	if registerResp != nil {
+		d.reconcileDNS(registerResp.DNSEnabled, registerResp.DNSDomain, registerResp.DNSRecords, registerResp.DNSResolvers)
 	}
 
 	// Apply peers returned by initial registration immediately so connectivity
@@ -531,6 +549,123 @@ func (d *Daemon) reconcileRelayClient(nearest *HubInfo) error {
 	return nil
 }
 
+// collectInterfaceIPs returns the active interface IPs, always including the
+// WireGuard interface mapped to the current mesh IP.
+func (d *Daemon) collectInterfaceIPs() map[string][]string {
+	ips := CollectInterfaceIPs()
+	if ips == nil {
+		ips = make(map[string][]string)
+	}
+	if d.state == nil || strings.TrimSpace(d.state.MeshIP) == "" {
+		return ips
+	}
+	iface := strings.TrimSpace(d.Config.Interface)
+	if iface == "" {
+		iface = DefaultInterface
+	}
+	meshIP := strings.TrimSpace(d.state.MeshIP)
+	existing := ips[iface]
+	found := false
+	for _, ip := range existing {
+		if ip == meshIP {
+			found = true
+			break
+		}
+	}
+	if !found {
+		existing = append(existing, meshIP)
+		sort.Strings(existing)
+		ips[iface] = existing
+	}
+	return ips
+}
+
+func (d *Daemon) dnsResolverSnapshot() *DNSResolver {
+	d.dnsMu.Lock()
+	defer d.dnsMu.Unlock()
+	return d.dnsResolver
+}
+
+func (d *Daemon) updateDNSState(enabled bool, addr string, resolvers []string) {
+	if d.state == nil {
+		return
+	}
+	changed := d.state.DNSEnabled != enabled ||
+		d.state.DNSAddr != addr ||
+		!stringSlicesEqual(d.state.DNSResolvers, resolvers)
+	if !changed {
+		return
+	}
+	d.state.DNSEnabled = enabled
+	d.state.DNSAddr = addr
+	if resolvers != nil {
+		d.state.DNSResolvers = append([]string(nil), resolvers...)
+	} else {
+		d.state.DNSResolvers = nil
+	}
+	if err := SaveState(d.Config.StateDir, d.state); err != nil {
+		d.logf("warning: failed to save DNS state: %v", err)
+	}
+}
+
+// reconcileDNS ensures the local DNS resolver is running or stopped to match
+// the effective configuration. DNS is strictly opt-in: it runs only when
+// enabled via Config.DNSEnabled or the control plane response.
+func (d *Daemon) reconcileDNS(dnsEnabled bool, dnsDomain string, records []DNSNodeRecord, controlPlaneResolvers []string) {
+	effectiveEnabled := d.Config.DNSEnabled || dnsEnabled
+	if !effectiveEnabled {
+		d.dnsMu.Lock()
+		resolver := d.dnsResolver
+		d.dnsResolver = nil
+		d.dnsMu.Unlock()
+		if resolver != nil {
+			if err := resolver.Close(); err != nil {
+				d.logf("warning: close DNS resolver: %v", err)
+			}
+			d.logf("DNS resolver stopped")
+		}
+		d.updateDNSState(false, "", nil)
+		return
+	}
+
+	var upstreams []string
+	if len(d.Config.DNSResolvers) > 0 {
+		upstreams = append([]string(nil), d.Config.DNSResolvers...)
+	} else {
+		upstreams = append([]string(nil), controlPlaneResolvers...)
+	}
+
+	listenAddr := strings.TrimSpace(d.Config.DNSAddr)
+	if listenAddr == "" {
+		meshIP := ""
+		if d.state != nil {
+			meshIP = strings.TrimSpace(d.state.MeshIP)
+		}
+		if meshIP != "" {
+			listenAddr = net.JoinHostPort(meshIP, "53")
+		} else {
+			listenAddr = ":53"
+		}
+	}
+
+	d.dnsMu.Lock()
+	if d.dnsResolver == nil {
+		resolver, err := NewDNSResolver(listenAddr, dnsDomain, records, upstreams)
+		if err != nil {
+			d.dnsMu.Unlock()
+			d.logf("warning: failed to start DNS resolver on %s: %v", listenAddr, err)
+		} else {
+			d.dnsResolver = resolver
+			d.dnsMu.Unlock()
+			d.logf("DNS resolver listening on %s", resolver.Addr())
+		}
+	} else {
+		d.dnsResolver.Update(dnsDomain, records, upstreams)
+		d.dnsMu.Unlock()
+	}
+	d.updateDNSState(true, listenAddr, upstreams)
+}
+
 func (d *Daemon) syncOnce(ctx context.Context) error {
 	if d.state == nil {
 		return fmt.Errorf("no node state")
@@ -560,6 +695,7 @@ func (d *Daemon) syncOnce(ctx context.Context) error {
 		RxBytes:        rx,
 		TxBytes:        tx,
 		LocalEndpoints: append([]string(nil), d.localEndpoints...),
+		InterfaceIPs:   d.collectInterfaceIPs(),
 		RelayPort:      relayPort,
 		HubLatencies:   copyLatencies(d.hubLatencies),
 		ConnectionMode: d.connectionMode,
@@ -585,6 +721,10 @@ func (d *Daemon) syncOnce(ctx context.Context) error {
 		d.state.OrgCIDR = resp.OrgCIDR
 		stateChanged = true
 	}
+	if resp.DNSDomain != "" && resp.DNSDomain != d.state.DNSDomain {
+		d.state.DNSDomain = resp.DNSDomain
+		stateChanged = true
+	}
 	if resp.TopologyMode != "" && resp.TopologyMode != d.state.TopologyMode {
 		d.state.TopologyMode = resp.TopologyMode
 		stateChanged = true
@@ -598,6 +738,8 @@ func (d *Daemon) syncOnce(ctx context.Context) error {
 			return fmt.Errorf("save updated state: %w", err)
 		}
 	}
+
+	d.reconcileDNS(resp.DNSEnabled, resp.DNSDomain, resp.DNSRecords, resp.DNSResolvers)
 
 	d.ensureIPForwarding(resp.IsHub)
 
@@ -662,6 +804,15 @@ func (d *Daemon) syncOnce(ctx context.Context) error {
 }
 
 func (d *Daemon) teardown() {
+	d.dnsMu.Lock()
+	dnsResolver := d.dnsResolver
+	d.dnsResolver = nil
+	d.dnsMu.Unlock()
+	if dnsResolver != nil {
+		if err := dnsResolver.Close(); err != nil {
+			d.logf("close DNS resolver: %v", err)
+		}
+	}
 	if d.relayClient != nil {
 		if err := d.relayClient.Close(); err != nil {
 			d.logf("close relay client: %v", err)

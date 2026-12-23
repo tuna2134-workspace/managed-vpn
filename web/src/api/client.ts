@@ -107,6 +107,9 @@ export interface VPNNode {
   hub_latencies?: Record<string, number>;
   connection_mode?: "direct" | "relayed" | "hub" | string;
   relay_hub_id?: string;
+  dns_enabled?: boolean;
+  dns_resolvers?: string[];
+  interface_ips?: Record<string, string[]>;
   ephemeral?: boolean;
   last_seen_at: number;
   rx_bytes?: number;
@@ -328,6 +331,8 @@ export const api = {
       allowed_ips: string[];
       is_hub: boolean;
       hub_node_id: string;
+      dns_enabled: boolean;
+      dns_resolvers: string[];
     }>,
   ) =>
     request<VPNNode>(`/orgs/${enc(orgId)}/nodes/${enc(nodeId)}`, {

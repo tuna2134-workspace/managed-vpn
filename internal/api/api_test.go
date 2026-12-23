@@ -1506,3 +1506,215 @@ func TestReviewSecurityFixes(t *testing.T) {
 		t.Fatalf("org admin removing owner = %d %s, want 403", resp.StatusCode, data)
 	}
 }
+
+func TestDNSResolverAndInterfaceIPsAPI(t *testing.T) {
+	env := newTestEnv(t)
+	adminClient := newClient(t)
+	_, orgA := env.setupAdmin(adminClient)
+	orgB := env.createOrg(adminClient, "Beta DNS", "beta-dns")
+	_, rawKeyA := env.createKey(adminClient, orgA.ID, true)
+	_, rawKeyB := env.createKey(adminClient, orgB.ID, true)
+
+	register := func(key, hostname string, seed byte, interfaceIPs map[string]any) vpnRegisterResponse {
+		t.Helper()
+		body := map[string]any{
+			"auth_key":    key,
+			"public_key":  wgPublicKey(seed),
+			"hostname":    hostname,
+			"listen_port": 51820,
+		}
+		if interfaceIPs != nil {
+			body["interface_ips"] = interfaceIPs
+		}
+		resp, data := env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", body)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s = %d %s", hostname, resp.StatusCode, data)
+		}
+		var out vpnRegisterResponse
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("decode register %s: %v (%s)", hostname, err, data)
+		}
+		return out
+	}
+
+	node1 := register(rawKeyA, "dns-one", 71, map[string]any{
+		"eth0": []string{"192.168.7.10", "fe80::10"},
+		"wg0":  []string{"100.64.1.1"},
+	})
+	node2 := register(rawKeyA, "dns-two", 72, map[string]any{
+		"eth0": []string{"192.168.7.20"},
+	})
+	nodeB := register(rawKeyB, "dns-b", 73, nil)
+
+	if node1.DNSEnabled || len(node1.DNSResolvers) != 0 {
+		t.Fatalf("node1 default DNS fields = enabled:%v resolvers:%v", node1.DNSEnabled, node1.DNSResolvers)
+	}
+	if node1.DNSDomain != orgA.DNSDomain || node1.DNSResolvers == nil {
+		t.Fatalf("node1 register DNS response = %+v", node1)
+	}
+
+	// PATCH normalizes bare IPs to port 53, keeps explicit ports, and dedupes.
+	resp, data := env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID+"/nodes/"+node1.NodeID, map[string]any{
+		"dns_enabled":   true,
+		"dns_resolvers": []string{"1.1.1.1", "8.8.8.8:5353", " 1.1.1.1:53 ", "", "8.8.8.8:5353"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch DNS fields = %d %s", resp.StatusCode, data)
+	}
+	var patched store.Node
+	if err := json.Unmarshal(data, &patched); err != nil {
+		t.Fatalf("decode patched node: %v (%s)", err, data)
+	}
+	if !patched.DNSEnabled {
+		t.Error("patched node dns_enabled = false, want true")
+	}
+	if len(patched.DNSResolvers) != 2 ||
+		patched.DNSResolvers[0] != "1.1.1.1:53" ||
+		patched.DNSResolvers[1] != "8.8.8.8:5353" {
+		t.Errorf("patched dns_resolvers = %#v, want [1.1.1.1:53 8.8.8.8:5353]", patched.DNSResolvers)
+	}
+	storedNode1, err := env.st.GetNodeByID(env.ctx, node1.NodeID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(node1): %v", err)
+	}
+	if !storedNode1.DNSEnabled || len(storedNode1.DNSResolvers) != 2 {
+		t.Errorf("stored DNS fields not persisted: %+v", storedNode1)
+	}
+
+	// Invalid resolver entries are rejected with 400.
+	for _, invalid := range []string{
+		"not-an-ip",
+		"1.1.1.1:0",
+		"1.1.1.1:65536",
+		"1.1.1.1:abc",
+		"256.1.1.1",
+		"http://1.1.1.1",
+		"[2001:db8::1]",
+		"2001:db8:::1:53",
+	} {
+		resp, data := env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID+"/nodes/"+node1.NodeID, map[string]any{
+			"dns_resolvers": []string{invalid},
+		})
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("invalid resolver %q status = %d %s, want 400", invalid, resp.StatusCode, data)
+		}
+	}
+
+	syncNode := func(token string, body map[string]any) (int, []byte, vpnSyncResponse) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal sync body: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/vpn/sync", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("new sync request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("sync request: %v", err)
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var out vpnSyncResponse
+		if resp.StatusCode == http.StatusOK {
+			if err := json.Unmarshal(data, &out); err != nil {
+				t.Fatalf("decode sync: %v (%s)", err, data)
+			}
+		}
+		return resp.StatusCode, data, out
+	}
+
+	// Sync reports interface_ips and receives DNS config plus same-org records.
+	status, data, syncOut := syncNode(node1.NodeToken, map[string]any{
+		"listen_port": 51820,
+		"interface_ips": map[string][]string{
+			"eth0":      {"192.168.20.10", "fe80::20", "not-an-ip"},
+			"wg0":       {"100.64.1.1"},
+			"bad/iface": {"10.0.0.1"},
+			"":          {"10.0.0.2"},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("sync node1 = %d %s", status, data)
+	}
+	if syncOut.DNSDomain != orgA.DNSDomain {
+		t.Errorf("sync dns_domain = %q, want %q", syncOut.DNSDomain, orgA.DNSDomain)
+	}
+	if !syncOut.DNSEnabled {
+		t.Error("sync dns_enabled = false, want true")
+	}
+	if len(syncOut.DNSResolvers) != 2 ||
+		syncOut.DNSResolvers[0] != "1.1.1.1:53" ||
+		syncOut.DNSResolvers[1] != "8.8.8.8:5353" {
+		t.Errorf("sync dns_resolvers = %#v", syncOut.DNSResolvers)
+	}
+	if len(syncOut.DNSRecords) != 2 {
+		t.Fatalf("sync dns_records = %+v, want node1 and node2 only", syncOut.DNSRecords)
+	}
+	recordsByID := map[string]dnsNodeRecord{}
+	for _, r := range syncOut.DNSRecords {
+		recordsByID[r.NodeID] = r
+	}
+	rec1, ok := recordsByID[node1.NodeID]
+	if !ok {
+		t.Fatalf("sync dns_records missing self: %+v", syncOut.DNSRecords)
+	}
+	if rec1.Name != "dns-one" || rec1.MeshIP != node1.MeshIP {
+		t.Errorf("self dns record = %+v", rec1)
+	}
+	if len(rec1.InterfaceIPs["eth0"]) != 2 ||
+		rec1.InterfaceIPs["eth0"][0] != "192.168.20.10" ||
+		rec1.InterfaceIPs["eth0"][1] != "fe80::20" ||
+		len(rec1.InterfaceIPs["wg0"]) != 1 || rec1.InterfaceIPs["wg0"][0] != "100.64.1.1" {
+		t.Errorf("self interface_ips = %#v", rec1.InterfaceIPs)
+	}
+	if _, ok := rec1.InterfaceIPs["bad/iface"]; ok {
+		t.Error("invalid interface name was not sanitized")
+	}
+	if _, ok := rec1.InterfaceIPs[""]; ok {
+		t.Error("empty interface name was not sanitized")
+	}
+	rec2, ok := recordsByID[node2.NodeID]
+	if !ok {
+		t.Fatalf("sync dns_records missing node2: %+v", syncOut.DNSRecords)
+	}
+	if len(rec2.InterfaceIPs["eth0"]) != 1 || rec2.InterfaceIPs["eth0"][0] != "192.168.7.20" {
+		t.Errorf("node2 interface_ips = %#v", rec2.InterfaceIPs)
+	}
+	if _, ok := recordsByID[nodeB.NodeID]; ok {
+		t.Error("sync dns_records leaked node from another organization")
+	}
+
+	persistedNode1, err := env.st.GetNodeByID(env.ctx, node1.NodeID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(node1 after sync): %v", err)
+	}
+	if len(persistedNode1.InterfaceIPs["eth0"]) != 2 ||
+		persistedNode1.InterfaceIPs["eth0"][0] != "192.168.20.10" {
+		t.Errorf("reported interface_ips not persisted: %#v", persistedNode1.InterfaceIPs)
+	}
+
+	// Unauthorized node receives an empty dns_records slice.
+	resp, data = env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgA.ID+"/nodes/"+node1.NodeID, map[string]any{
+		"authorized": false,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("deauthorize node1 = %d %s", resp.StatusCode, data)
+	}
+	status, data, syncOut = syncNode(node1.NodeToken, map[string]any{"listen_port": 51820})
+	if status != http.StatusOK {
+		t.Fatalf("sync unauthorized node1 = %d %s", status, data)
+	}
+	if syncOut.Authorized {
+		t.Error("sync authorized = true after deauthorization")
+	}
+	if len(syncOut.DNSRecords) != 0 {
+		t.Errorf("unauthorized sync dns_records = %+v, want empty", syncOut.DNSRecords)
+	}
+	if !strings.Contains(string(data), `"dns_records":[]`) {
+		t.Errorf("unauthorized sync dns_records should encode as [], got %s", data)
+	}
+}

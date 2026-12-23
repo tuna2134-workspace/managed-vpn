@@ -9,6 +9,8 @@ Managed Mesh VPN は、WireGuard をベースにしたセルフホスト型の�
   - `hub-spoke` モードでは、任意のノードを **Hub** に昇格させることで、Spoke 同士の直接ピアをなくし、ピアセッションの増加を抑えられます。Spoke を特定の Hub に固定したり、複数 Hub のバックボーンを利用したりできます。詳細は [docs/hub-spoke.md](docs/hub-spoke.md) を参照してください。
 - **NAT トラバーサルとレイテンシ基準の Hub リレー**
   - STUN/Probe による反射エンドポイント検出、LAN ローカルエンドポイント、UDP ホールパンチングで直接接続を確立します。直接接続できない場合は、計測した RTT が最小の Hub のリレーサーバーを自動選択してフォールバックし、WireGuard のエンドツーエンド暗号化を維持したまま通信を継続します。`hub-spoke` モードの未固定 Spoke も最寄りの Hub を自動選択します。詳細は [docs/nat-and-relay.md](docs/nat-and-relay.md) を参照してください。
+- **オプトイン方式のクライアント DNS リゾルバーとインターフェース別正引き**
+  - クライアントごとに明示的に有効化（UI/API の `dns_enabled: true` または `vpnclient up --dns`）した場合のみローカル DNS リゾルバーを起動します。`/etc/resolv.conf` や `systemd-resolved` は自動変更しません。`<node>.<dns_domain>` と `<ifname>.<node>.<dns_domain>` の正引き、クライアントごとの上流 DNS リゾルバー設定に対応します。詳細は [docs/dns.md](docs/dns.md) を参照してください。
 - **OIDC シングルサインオン**
   - 外部の OpenID Connect プロバイダーを System Admin が登録でき、ログインとアカウント連携（リンク）に対応します。PKCE S256、state、nonce、ID Token 検証を実装し、`(issuer, subject)` のみでユーザーを識別します。
 - **OWASP 準拠の認証・セッション管理**
@@ -52,6 +54,7 @@ sudo ./vpnclient up --server http://<server-host>:8080 --auth-key <vpk_...>
 - [docs/getting-started.md](docs/getting-started.md) — 前提環境、ビルド、サーバー起動、初期セットアップ、事前認証キー発行、Linux クライアント登録
 - [docs/hub-spoke.md](docs/hub-spoke.md) — Full Mesh の O(N²) 問題、Hub-Spoke への切り替え、Hub 昇格、Spoke の固定、IP フォワーディングとファイアウォール
 - [docs/nat-and-relay.md](docs/nat-and-relay.md) — STUN/Probe による NAT トラバーサル、UDP ホールパンチング、Hub のレイテンシ計測と自動選択、Hub リレーへのフォールバック、必要な UDP ポート
+- [docs/dns.md](docs/dns.md) — オプトイン方式のクライアント DNS リゾルバー、`/etc/resolv.conf` を自動変更しないポリシー、`<ifname>.<node>.<dns_domain>` 正引き、クライアントごとの上流リゾルバー設定、利用例
 - [docs/authentication-and-oidc.md](docs/authentication-and-oidc.md) — OWASP に基づく認証・セッション設計、OIDC プロバイダー設定、PKCE/nonce、`(iss, sub)` 連携と JIT プロビジョニング
 - [docs/operations-and-api.md](docs/operations-and-api.md) — サーバー環境変数、`vpnclient` CLI、組織ロール、REST API リファレンス
 
@@ -66,6 +69,6 @@ internal/
   store/                  # SQLite（WAL / FK）とドメインモデル・クエリ
   auth/                   # パスワード、セッション、ロックアウト、OIDC、CSRF
   api/                    # REST API、セキュリティヘッダー、SPA 配信
-  vpn/                    # wgctrl-go / netlink によるクライアントデーモン、NAT トラバーサル、Hub リレー
+  vpn/                    # wgctrl-go / netlink によるクライアントデーモン、NAT トラバーサル、Hub リレー、オプトイン DNS リゾルバー
 web/                      # React + Vite + TanStack Router + Chakra UI v3
 ```

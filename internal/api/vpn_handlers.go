@@ -29,6 +29,14 @@ type HubInfo struct {
 	RelayPort int    `json:"relay_port"`
 }
 
+// dnsNodeRecord is an authorized same-org node exposed for forward DNS lookup.
+type dnsNodeRecord struct {
+	NodeID       string              `json:"node_id"`
+	Name         string              `json:"name"`
+	MeshIP       string              `json:"mesh_ip"`
+	InterfaceIPs map[string][]string `json:"interface_ips"`
+}
+
 type peerConfig struct {
 	NodeID                 string   `json:"node_id"`
 	Name                   string   `json:"name"`
@@ -103,6 +111,83 @@ func normalizeHubLatencies(in map[string]int64) map[string]int64 {
 	return out
 }
 
+func validInterfaceName(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 15 {
+		return false
+	}
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeInterfaceIPs sanitizes reported interface IPs, keeping only valid
+// interface names and valid IP addresses.
+func normalizeInterfaceIPs(in map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(in))
+	for rawName, rawIPs := range in {
+		name := strings.TrimSpace(rawName)
+		if !validInterfaceName(name) {
+			continue
+		}
+		seen := make(map[string]struct{}, len(rawIPs))
+		ips := make([]string, 0, len(rawIPs))
+		for _, rawIP := range rawIPs {
+			ip := net.ParseIP(strings.TrimSpace(rawIP))
+			if ip == nil {
+				continue
+			}
+			canonical := ip.String()
+			if _, ok := seen[canonical]; ok {
+				continue
+			}
+			seen[canonical] = struct{}{}
+			ips = append(ips, canonical)
+		}
+		if len(ips) > 0 {
+			out[name] = ips
+		}
+	}
+	return out
+}
+
+func buildDNSNodeRecords(nodes []store.Node) []dnsNodeRecord {
+	out := make([]dnsNodeRecord, 0, len(nodes))
+	for _, n := range nodes {
+		ips := n.InterfaceIPs
+		if ips == nil {
+			ips = map[string][]string{}
+		}
+		out = append(out, dnsNodeRecord{
+			NodeID:       n.ID,
+			Name:         n.Name,
+			MeshIP:       n.MeshIP,
+			InterfaceIPs: ips,
+		})
+	}
+	return out
+}
+
+func (s *Server) listOrgDNSRecords(ctx context.Context, node *store.Node) ([]dnsNodeRecord, error) {
+	if !node.Authorized {
+		return []dnsNodeRecord{}, nil
+	}
+	nodes, err := s.Store.ListAuthorizedOrgNodes(ctx, node.OrgID)
+	if err != nil {
+		return nil, err
+	}
+	return buildDNSNodeRecords(nodes), nil
+}
+
+func nodeDNSResolvers(node *store.Node) []string {
+	if node.DNSResolvers == nil {
+		return []string{}
+	}
+	return node.DNSResolvers
+}
+
 func (s *Server) stunServers() []string {
 	out := []string{}
 	ep := strings.TrimSpace(s.Config.PublicSTUNEndpoint)
@@ -154,29 +239,33 @@ func sha256Hex(s string) string {
 }
 
 type vpnRegisterRequest struct {
-	AuthKey        string           `json:"auth_key"`
-	PublicKey      string           `json:"public_key"`
-	Hostname       string           `json:"hostname"`
-	ListenPort     int              `json:"listen_port"`
-	Endpoint       string           `json:"endpoint"`
-	LocalEndpoints []string         `json:"local_endpoints"`
-	RelayPort      int              `json:"relay_port"`
-	HubLatencies   map[string]int64 `json:"hub_latencies"`
-	ConnectionMode string           `json:"connection_mode"`
-	RelayHubID     string           `json:"relay_hub_id"`
+	AuthKey        string              `json:"auth_key"`
+	PublicKey      string              `json:"public_key"`
+	Hostname       string              `json:"hostname"`
+	ListenPort     int                 `json:"listen_port"`
+	Endpoint       string              `json:"endpoint"`
+	LocalEndpoints []string            `json:"local_endpoints"`
+	RelayPort      int                 `json:"relay_port"`
+	HubLatencies   map[string]int64    `json:"hub_latencies"`
+	ConnectionMode string              `json:"connection_mode"`
+	RelayHubID     string              `json:"relay_hub_id"`
+	InterfaceIPs   map[string][]string `json:"interface_ips"`
 }
 
 type vpnRegisterResponse struct {
-	NodeID       string       `json:"node_id"`
-	NodeToken    string       `json:"node_token"`
-	MeshIP       string       `json:"mesh_ip"`
-	OrgCIDR      string       `json:"org_cidr"`
-	DNSDomain    string       `json:"dns_domain"`
-	TopologyMode string       `json:"topology_mode"`
-	IsHub        bool         `json:"is_hub"`
-	Peers        []peerConfig `json:"peers"`
-	STUNServers  []string     `json:"stun_servers"`
-	Hubs         []HubInfo    `json:"hubs"`
+	NodeID       string          `json:"node_id"`
+	NodeToken    string          `json:"node_token"`
+	MeshIP       string          `json:"mesh_ip"`
+	OrgCIDR      string          `json:"org_cidr"`
+	DNSDomain    string          `json:"dns_domain"`
+	DNSEnabled   bool            `json:"dns_enabled"`
+	DNSResolvers []string        `json:"dns_resolvers"`
+	DNSRecords   []dnsNodeRecord `json:"dns_records"`
+	TopologyMode string          `json:"topology_mode"`
+	IsHub        bool            `json:"is_hub"`
+	Peers        []peerConfig    `json:"peers"`
+	STUNServers  []string        `json:"stun_servers"`
+	Hubs         []HubInfo       `json:"hubs"`
 }
 
 func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
@@ -247,6 +336,7 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 		HubLatencies:   normalizeHubLatencies(req.HubLatencies),
 		ConnectionMode: connectionMode,
 		RelayHubID:     strings.TrimSpace(req.RelayHubID),
+		InterfaceIPs:   normalizeInterfaceIPs(req.InterfaceIPs),
 		Tags:           tags,
 		Ephemeral:      key.Ephemeral,
 	})
@@ -281,6 +371,11 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list hubs")
 		return
 	}
+	dnsRecords, err := s.listOrgDNSRecords(r.Context(), node)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list DNS records")
+		return
+	}
 	s.audit(r, key.CreatedBy, "", "vpn_node_registered", "org="+node.OrgID+" node="+node.ID)
 	writeJSON(w, http.StatusCreated, vpnRegisterResponse{
 		NodeID:       node.ID,
@@ -288,6 +383,9 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 		MeshIP:       node.MeshIP,
 		OrgCIDR:      org.CIDR,
 		DNSDomain:    org.DNSDomain,
+		DNSEnabled:   node.DNSEnabled,
+		DNSResolvers: nodeDNSResolvers(node),
+		DNSRecords:   dnsRecords,
 		TopologyMode: org.TopologyMode,
 		IsHub:        node.IsHub,
 		Peers:        buildPeers(peers),
@@ -297,27 +395,32 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 type vpnSyncRequest struct {
-	Endpoint       string           `json:"endpoint"`
-	ListenPort     int              `json:"listen_port"`
-	RxBytes        int64            `json:"rx_bytes"`
-	TxBytes        int64            `json:"tx_bytes"`
-	LocalEndpoints []string         `json:"local_endpoints"`
-	RelayPort      int              `json:"relay_port"`
-	HubLatencies   map[string]int64 `json:"hub_latencies"`
-	ConnectionMode string           `json:"connection_mode"`
-	RelayHubID     string           `json:"relay_hub_id"`
+	Endpoint       string              `json:"endpoint"`
+	ListenPort     int                 `json:"listen_port"`
+	RxBytes        int64               `json:"rx_bytes"`
+	TxBytes        int64               `json:"tx_bytes"`
+	LocalEndpoints []string            `json:"local_endpoints"`
+	RelayPort      int                 `json:"relay_port"`
+	HubLatencies   map[string]int64    `json:"hub_latencies"`
+	ConnectionMode string              `json:"connection_mode"`
+	RelayHubID     string              `json:"relay_hub_id"`
+	InterfaceIPs   map[string][]string `json:"interface_ips"`
 }
 
 type vpnSyncResponse struct {
-	NodeID       string       `json:"node_id"`
-	MeshIP       string       `json:"mesh_ip"`
-	OrgCIDR      string       `json:"org_cidr"`
-	Authorized   bool         `json:"authorized"`
-	TopologyMode string       `json:"topology_mode"`
-	IsHub        bool         `json:"is_hub"`
-	Peers        []peerConfig `json:"peers"`
-	STUNServers  []string     `json:"stun_servers"`
-	Hubs         []HubInfo    `json:"hubs"`
+	NodeID       string          `json:"node_id"`
+	MeshIP       string          `json:"mesh_ip"`
+	OrgCIDR      string          `json:"org_cidr"`
+	DNSDomain    string          `json:"dns_domain"`
+	DNSEnabled   bool            `json:"dns_enabled"`
+	DNSResolvers []string        `json:"dns_resolvers"`
+	DNSRecords   []dnsNodeRecord `json:"dns_records"`
+	Authorized   bool            `json:"authorized"`
+	TopologyMode string          `json:"topology_mode"`
+	IsHub        bool            `json:"is_hub"`
+	Peers        []peerConfig    `json:"peers"`
+	STUNServers  []string        `json:"stun_servers"`
+	Hubs         []HubInfo       `json:"hubs"`
 }
 
 func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
@@ -359,6 +462,10 @@ func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid connection_mode")
 		return
 	}
+	var interfaceIPs map[string][]string
+	if req.InterfaceIPs != nil {
+		interfaceIPs = normalizeInterfaceIPs(req.InterfaceIPs)
+	}
 	if err := s.Store.UpdateNodeSyncFull(r.Context(), node.ID, store.NodeSyncUpdate{
 		Endpoint:       endpoint,
 		ListenPort:     listenPort,
@@ -369,6 +476,7 @@ func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
 		RelayHubID:     strings.TrimSpace(req.RelayHubID),
 		RxBytes:        req.RxBytes,
 		TxBytes:        req.TxBytes,
+		InterfaceIPs:   interfaceIPs,
 	}); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update node sync")
 		return
@@ -401,10 +509,19 @@ func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list hubs")
 		return
 	}
+	dnsRecords, err := s.listOrgDNSRecords(r.Context(), node)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list DNS records")
+		return
+	}
 	writeJSON(w, http.StatusOK, vpnSyncResponse{
 		NodeID:       node.ID,
 		MeshIP:       node.MeshIP,
 		OrgCIDR:      org.CIDR,
+		DNSDomain:    org.DNSDomain,
+		DNSEnabled:   node.DNSEnabled,
+		DNSResolvers: nodeDNSResolvers(node),
+		DNSRecords:   dnsRecords,
 		Authorized:   node.Authorized,
 		TopologyMode: org.TopologyMode,
 		IsHub:        node.IsHub,

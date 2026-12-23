@@ -18,7 +18,7 @@ import (
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  vpnclient up --server <url> --auth-key <key> [--iface wg0] [--port 51820] [--relay-port 51821] [--endpoint host:port] [--stun host:port] [--direct-timeout 15s] [--state-dir /var/lib/managed-vpn] [--sync-interval 5s]
+  vpnclient up --server <url> --auth-key <key> [--iface wg0] [--port 51820] [--relay-port 51821] [--endpoint host:port] [--stun host:port] [--direct-timeout 15s] [--state-dir /var/lib/managed-vpn] [--sync-interval 5s] [--dns] [--dns-addr host:port] [--dns-upstream ip[:port],...]
   vpnclient down [--iface wg0]
   vpnclient status [--iface wg0] [--state-dir /var/lib/managed-vpn]
 `)
@@ -81,6 +81,9 @@ func runUp(args []string) error {
 		directTimeout time.Duration
 		stateDir      string
 		syncInterval  time.Duration
+		dnsEnabled    bool
+		dnsAddr       string
+		dnsUpstream   string
 	)
 	fs.StringVar(&serverURL, "server", "", "control plane base URL")
 	fs.StringVar(&authKey, "auth-key", "", "pre-auth key for node registration")
@@ -93,6 +96,9 @@ func runUp(args []string) error {
 	fs.DurationVar(&directTimeout, "direct-timeout", vpn.DefaultDirectTimeout, "direct handshake timeout before relay fallback")
 	fs.StringVar(&stateDir, "state-dir", vpn.DefaultStateDir, "state directory")
 	fs.DurationVar(&syncInterval, "sync-interval", vpn.DefaultSyncInterval, "control plane sync interval")
+	fs.BoolVar(&dnsEnabled, "dns", false, "explicitly enable the local DNS resolver")
+	fs.StringVar(&dnsAddr, "dns-addr", "", "DNS resolver listen address (defaults to <mesh_ip>:53 when enabled)")
+	fs.StringVar(&dnsUpstream, "dns-upstream", "", "comma-separated upstream DNS resolvers ip[:port]")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -104,6 +110,14 @@ func runUp(args []string) error {
 	}
 	if relayPort <= 0 {
 		relayPort = port + 1
+	}
+	var dnsResolvers []string
+	if strings.TrimSpace(dnsUpstream) != "" {
+		var err error
+		dnsResolvers, err = vpn.NormalizeDNSResolvers(strings.Split(dnsUpstream, ","))
+		if err != nil {
+			return err
+		}
 	}
 
 	cfg := vpn.DaemonConfig{
@@ -119,6 +133,9 @@ func runUp(args []string) error {
 		StateDir:      stateDir,
 		SyncInterval:  syncInterval,
 		MTU:           vpn.DefaultMTU,
+		DNSEnabled:    dnsEnabled,
+		DNSAddr:       dnsAddr,
+		DNSResolvers:  dnsResolvers,
 	}
 	daemon := vpn.NewDaemon(
 		cfg,
@@ -156,6 +173,9 @@ type statusOutput struct {
 	TopologyMode string     `json:"topology_mode,omitempty"`
 	IsHub        bool       `json:"is_hub"`
 	Role         string     `json:"role,omitempty"`
+	DNSEnabled   bool       `json:"dns_enabled"`
+	DNSAddr      string     `json:"dns_addr"`
+	DNSResolvers []string   `json:"dns_resolvers"`
 	RxBytes      int64      `json:"rx_bytes"`
 	TxBytes      int64      `json:"tx_bytes"`
 	Error        string     `json:"error,omitempty"`
@@ -169,7 +189,7 @@ func runStatus(args []string) error {
 		return err
 	}
 
-	out := statusOutput{Interface: *iface}
+	out := statusOutput{Interface: *iface, DNSResolvers: []string{}}
 	st, err := vpn.LoadState(*stateDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -181,6 +201,11 @@ func runStatus(args []string) error {
 		out.State = &redacted
 		out.TopologyMode = st.TopologyMode
 		out.IsHub = st.IsHub
+		out.DNSEnabled = st.DNSEnabled
+		out.DNSAddr = st.DNSAddr
+		if st.DNSResolvers != nil {
+			out.DNSResolvers = append([]string(nil), st.DNSResolvers...)
+		}
 		if st.TopologyMode == "hub-spoke" {
 			if st.IsHub {
 				out.Role = "hub"

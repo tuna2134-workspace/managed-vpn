@@ -1682,3 +1682,175 @@ func TestSecretsOmittedFromJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestSchemaV4DNSAndInterfaceIPs(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	hasColumn := func(table, column string) bool {
+		t.Helper()
+		rows, err := s.DB().QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+		if err != nil {
+			t.Fatalf("PRAGMA table_info(%s): %v", table, err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt any
+			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+				t.Fatalf("scan table_info: %v", err)
+			}
+			if name == column {
+				return true
+			}
+		}
+		return false
+	}
+	for _, column := range []string{"dns_enabled", "dns_resolvers", "interface_ips"} {
+		if !hasColumn("nodes", column) {
+			t.Errorf("nodes missing %s column", column)
+		}
+	}
+
+	orgA := mustOrg(t, s, "DNS Org A", "dns-org-a", "")
+	orgB := mustOrg(t, s, "DNS Org B", "dns-org-b", "")
+	n1 := mustNode(t, s, orgA.ID, "dns-node1")
+	n2 := mustNode(t, s, orgA.ID, "dns-node2")
+	n3 := mustNode(t, s, orgA.ID, "dns-node3")
+	other := mustNode(t, s, orgB.ID, "dns-other")
+
+	if n1.DNSEnabled {
+		t.Error("new node dns_enabled should default false")
+	}
+	if n1.DNSResolvers == nil || len(n1.DNSResolvers) != 0 {
+		t.Errorf("new node dns_resolvers = %#v, want empty non-nil slice", n1.DNSResolvers)
+	}
+	if n1.InterfaceIPs == nil || len(n1.InterfaceIPs) != 0 {
+		t.Errorf("new node interface_ips = %#v, want empty non-nil map", n1.InterfaceIPs)
+	}
+
+	loaded, err := s.GetNodeByID(ctx, n1.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(n1): %v", err)
+	}
+	loaded.DNSEnabled = true
+	loaded.DNSResolvers = []string{"1.1.1.1:53", "8.8.8.8:5353"}
+	if err := s.UpdateNode(ctx, loaded); err != nil {
+		t.Fatalf("UpdateNode DNS fields: %v", err)
+	}
+	reloaded, err := s.GetNodeByID(ctx, n1.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(n1 after update): %v", err)
+	}
+	if !reloaded.DNSEnabled || len(reloaded.DNSResolvers) != 2 ||
+		reloaded.DNSResolvers[0] != "1.1.1.1:53" || reloaded.DNSResolvers[1] != "8.8.8.8:5353" {
+		t.Errorf("DNS fields not persisted: %+v", reloaded)
+	}
+
+	if err := s.UpdateNodeSyncFull(ctx, n1.ID, NodeSyncUpdate{
+		Endpoint:   "203.0.113.7:51820",
+		ListenPort: 51820,
+		InterfaceIPs: map[string][]string{
+			"eth0": {"192.168.1.10", "fe80::1"},
+			"wg0":  {"100.64.1.1"},
+		},
+	}); err != nil {
+		t.Fatalf("UpdateNodeSyncFull interface_ips: %v", err)
+	}
+	reloaded, err = s.GetNodeByID(ctx, n1.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(n1 after sync): %v", err)
+	}
+	if len(reloaded.InterfaceIPs) != 2 ||
+		len(reloaded.InterfaceIPs["eth0"]) != 2 || reloaded.InterfaceIPs["eth0"][0] != "192.168.1.10" ||
+		len(reloaded.InterfaceIPs["wg0"]) != 1 || reloaded.InterfaceIPs["wg0"][0] != "100.64.1.1" {
+		t.Errorf("interface_ips not persisted: %#v", reloaded.InterfaceIPs)
+	}
+
+	// A nil InterfaceIPs leaves the existing map untouched.
+	if err := s.UpdateNodeSyncFull(ctx, n1.ID, NodeSyncUpdate{
+		Endpoint:   "203.0.113.8:51820",
+		ListenPort: 51820,
+	}); err != nil {
+		t.Fatalf("UpdateNodeSyncFull nil interface_ips: %v", err)
+	}
+	reloaded, err = s.GetNodeByID(ctx, n1.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(n1 after nil sync): %v", err)
+	}
+	if len(reloaded.InterfaceIPs) != 2 || reloaded.InterfaceIPs["eth0"][0] != "192.168.1.10" {
+		t.Errorf("nil interface_ips should preserve existing value: %#v", reloaded.InterfaceIPs)
+	}
+
+	// Registration persists DNS fields and interface IPs as well.
+	registered, err := s.RegisterNode(ctx, &Node{
+		OrgID:          orgA.ID,
+		Name:           "dns-registered",
+		Hostname:       "dns-registered.example.com",
+		PublicKey:      "pub-dns-registered",
+		TokenHash:      "tok-dns-registered",
+		DNSEnabled:     true,
+		DNSResolvers:   []string{"9.9.9.9:53"},
+		InterfaceIPs:   map[string][]string{"enp0s3": {"10.0.0.5"}},
+		ConnectionMode: "direct",
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode with DNS fields: %v", err)
+	}
+	regReloaded, err := s.GetNodeByID(ctx, registered.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(registered): %v", err)
+	}
+	if !regReloaded.DNSEnabled || len(regReloaded.DNSResolvers) != 1 ||
+		regReloaded.DNSResolvers[0] != "9.9.9.9:53" ||
+		len(regReloaded.InterfaceIPs["enp0s3"]) != 1 ||
+		regReloaded.InterfaceIPs["enp0s3"][0] != "10.0.0.5" {
+		t.Errorf("registered DNS fields not persisted: %+v", regReloaded)
+	}
+
+	// Unauthorize n3, then verify ListAuthorizedOrgNodes filters and orders.
+	n3Loaded, err := s.GetNodeByID(ctx, n3.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(n3): %v", err)
+	}
+	n3Loaded.Authorized = false
+	if err := s.UpdateNode(ctx, n3Loaded); err != nil {
+		t.Fatalf("UpdateNode unauthorize n3: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = 100 WHERE id = ?`, n2.ID); err != nil {
+		t.Fatalf("set n2 created_at: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = 200 WHERE id = ?`, n1.ID); err != nil {
+		t.Fatalf("set n1 created_at: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE nodes SET created_at = 50 WHERE id = ?`, n3.ID); err != nil {
+		t.Fatalf("set n3 created_at: %v", err)
+	}
+
+	authorized, err := s.ListAuthorizedOrgNodes(ctx, orgA.ID)
+	if err != nil {
+		t.Fatalf("ListAuthorizedOrgNodes(orgA): %v", err)
+	}
+	if len(authorized) != 3 {
+		t.Fatalf("authorized orgA nodes = %d (%+v), want n2, n1, registered", len(authorized), authorized)
+	}
+	if authorized[0].ID != n2.ID || authorized[1].ID != n1.ID || authorized[2].ID != registered.ID {
+		t.Errorf("authorized order = [%s,%s,%s], want [n2,n1,registered]",
+			authorized[0].ID, authorized[1].ID, authorized[2].ID)
+	}
+	for _, n := range authorized {
+		if n.ID == n3.ID || n.ID == other.ID || n.OrgID != orgA.ID {
+			t.Errorf("unexpected node in authorized list: %+v", n)
+		}
+	}
+
+	authorizedB, err := s.ListAuthorizedOrgNodes(ctx, orgB.ID)
+	if err != nil {
+		t.Fatalf("ListAuthorizedOrgNodes(orgB): %v", err)
+	}
+	if len(authorizedB) != 1 || authorizedB[0].ID != other.ID {
+		t.Errorf("authorized orgB nodes = %+v, want only other", authorizedB)
+	}
+}

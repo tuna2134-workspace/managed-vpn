@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -461,12 +463,52 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateNodeRequest struct {
-	Name       *string   `json:"name"`
-	Authorized *bool     `json:"authorized"`
-	Tags       *[]string `json:"tags"`
-	AllowedIPs *[]string `json:"allowed_ips"`
-	IsHub      *bool     `json:"is_hub"`
-	HubNodeID  *string   `json:"hub_node_id"`
+	Name         *string   `json:"name"`
+	Authorized   *bool     `json:"authorized"`
+	Tags         *[]string `json:"tags"`
+	AllowedIPs   *[]string `json:"allowed_ips"`
+	IsHub        *bool     `json:"is_hub"`
+	HubNodeID    *string   `json:"hub_node_id"`
+	DNSEnabled   *bool     `json:"dns_enabled"`
+	DNSResolvers *[]string `json:"dns_resolvers"`
+}
+
+// normalizeDNSResolvers validates and normalizes upstream DNS resolver entries.
+// Bare IPs are normalized to port 53; ip:port entries keep their port. Empty
+// entries are skipped and duplicates are removed while preserving order.
+func normalizeDNSResolvers(entries []string) ([]string, error) {
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		var normalized string
+		if ip := net.ParseIP(entry); ip != nil {
+			normalized = net.JoinHostPort(ip.String(), "53")
+		} else {
+			host, portStr, err := net.SplitHostPort(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid DNS resolver %q", entry)
+			}
+			ip := net.ParseIP(host)
+			if ip == nil {
+				return nil, fmt.Errorf("invalid DNS resolver IP in %q", entry)
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 1 || port > 65535 {
+				return nil, fmt.Errorf("invalid DNS resolver port in %q", entry)
+			}
+			normalized = net.JoinHostPort(ip.String(), strconv.Itoa(port))
+		}
+		if _, ok := seen[normalized]; ok {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
+	}
+	return out, nil
 }
 
 func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
@@ -532,6 +574,17 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		if node.IsHub {
 			node.HubNodeID = ""
 		}
+	}
+	if req.DNSEnabled != nil {
+		node.DNSEnabled = *req.DNSEnabled
+	}
+	if req.DNSResolvers != nil {
+		resolvers, err := normalizeDNSResolvers(*req.DNSResolvers)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		node.DNSResolvers = resolvers
 	}
 	if req.HubNodeID != nil {
 		hubNodeID := strings.TrimSpace(*req.HubNodeID)
