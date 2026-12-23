@@ -33,6 +33,8 @@ type State struct {
 	DNSResolvers []string `json:"dns_resolvers,omitempty"`
 	TopologyMode string   `json:"topology_mode,omitempty"`
 	IsHub        bool     `json:"is_hub"`
+	IsExitNode   bool     `json:"is_exit_node"`
+	ExitNodeID   string   `json:"exit_node_id"`
 }
 
 // KeyPath returns the path to the WireGuard private key in stateDir.

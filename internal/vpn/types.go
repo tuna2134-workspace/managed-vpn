@@ -50,6 +50,8 @@ type RegisterResponse struct {
 	DNSRecords   []DNSNodeRecord `json:"dns_records"`
 	TopologyMode string          `json:"topology_mode"`
 	IsHub        bool            `json:"is_hub"`
+	IsExitNode   bool            `json:"is_exit_node"`
+	ExitNodeID   string          `json:"exit_node_id"`
 	Peers        []PeerConfig    `json:"peers"`
 	STUNServers  []string        `json:"stun_servers"`
 	Hubs         []HubInfo       `json:"hubs"`
@@ -81,6 +83,8 @@ type SyncResponse struct {
 	DNSRecords   []DNSNodeRecord `json:"dns_records"`
 	TopologyMode string          `json:"topology_mode"`
 	IsHub        bool            `json:"is_hub"`
+	IsExitNode   bool            `json:"is_exit_node"`
+	ExitNodeID   string          `json:"exit_node_id"`
 	Peers        []PeerConfig    `json:"peers"`
 	STUNServers  []string        `json:"stun_servers"`
 	Hubs         []HubInfo       `json:"hubs"`
@@ -98,6 +102,7 @@ type PeerConfig struct {
 	LocalEndpoints         []string `json:"local_endpoints"`
 	RelayPort              int      `json:"relay_port"`
 	IsHub                  bool     `json:"is_hub"`
+	IsExitNode             bool     `json:"is_exit_node"`
 }
 
 // LinkManager abstracts the kernel network link operations used by the daemon.
@@ -110,6 +115,12 @@ type LinkManager interface {
 	ReconcileRoutes(name string, cidrs []string) error
 	DeleteLink(name string) error
 	EnableIPForwarding() error
+}
+
+// ExitNodeManager configures the host data plane for Exit Node operation.
+type ExitNodeManager interface {
+	EnableExitNode(wgIface, egressIface, orgCIDR string) error
+	DisableExitNode() error
 }
 
 // WGManager abstracts the WireGuard device configuration and statistics calls.

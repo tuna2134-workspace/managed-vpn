@@ -48,6 +48,7 @@ type peerConfig struct {
 	LocalEndpoints         []string `json:"local_endpoints"`
 	RelayPort              int      `json:"relay_port"`
 	IsHub                  bool     `json:"is_hub"`
+	IsExitNode             bool     `json:"is_exit_node"`
 }
 
 func buildPeers(nodes []store.Node) []peerConfig {
@@ -72,6 +73,7 @@ func buildPeers(nodes []store.Node) []peerConfig {
 			LocalEndpoints:         localEndpoints,
 			RelayPort:              n.RelayPort,
 			IsHub:                  n.IsHub,
+			IsExitNode:             n.IsExitNode,
 		})
 	}
 	return peers
@@ -263,6 +265,8 @@ type vpnRegisterResponse struct {
 	DNSRecords   []dnsNodeRecord `json:"dns_records"`
 	TopologyMode string          `json:"topology_mode"`
 	IsHub        bool            `json:"is_hub"`
+	IsExitNode   bool            `json:"is_exit_node"`
+	ExitNodeID   string          `json:"exit_node_id"`
 	Peers        []peerConfig    `json:"peers"`
 	STUNServers  []string        `json:"stun_servers"`
 	Hubs         []HubInfo       `json:"hubs"`
@@ -388,6 +392,8 @@ func (s *Server) handleVPNRegister(w http.ResponseWriter, r *http.Request) {
 		DNSRecords:   dnsRecords,
 		TopologyMode: org.TopologyMode,
 		IsHub:        node.IsHub,
+		IsExitNode:   node.IsExitNode,
+		ExitNodeID:   node.ExitNodeID,
 		Peers:        buildPeers(peers),
 		STUNServers:  s.stunServers(),
 		Hubs:         hubs,
@@ -418,6 +424,8 @@ type vpnSyncResponse struct {
 	Authorized   bool            `json:"authorized"`
 	TopologyMode string          `json:"topology_mode"`
 	IsHub        bool            `json:"is_hub"`
+	IsExitNode   bool            `json:"is_exit_node"`
+	ExitNodeID   string          `json:"exit_node_id"`
 	Peers        []peerConfig    `json:"peers"`
 	STUNServers  []string        `json:"stun_servers"`
 	Hubs         []HubInfo       `json:"hubs"`
@@ -525,6 +533,8 @@ func (s *Server) handleVPNSync(w http.ResponseWriter, r *http.Request) {
 		Authorized:   node.Authorized,
 		TopologyMode: org.TopologyMode,
 		IsHub:        node.IsHub,
+		IsExitNode:   node.IsExitNode,
+		ExitNodeID:   node.ExitNodeID,
 		Peers:        peers,
 		STUNServers:  s.stunServers(),
 		Hubs:         hubs,

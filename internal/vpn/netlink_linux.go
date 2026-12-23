@@ -169,8 +169,14 @@ func (m *NetlinkLinkManager) ReconcileRoutes(name string, cidrs []string) error 
 		if _, ok := connected[key]; ok {
 			continue
 		}
-		if route.Dst.IP != nil && (route.Dst.IP.IsUnspecified() ||
-			route.Dst.IP.IsMulticast() || route.Dst.IP.IsLinkLocalUnicast()) {
+		// Only skip true default routes (prefix length 0). Host routes such
+		// as 0.0.0.0/1 installed for Exit Node traffic must be removed when
+		// they are no longer desired.
+		if ones, bits := route.Dst.Mask.Size(); bits > 0 && ones == 0 {
+			continue
+		}
+		if route.Dst.IP != nil && (route.Dst.IP.IsMulticast() ||
+			route.Dst.IP.IsLinkLocalUnicast()) {
 			continue
 		}
 		if err := netlink.RouteDel(&route); err != nil && !errors.Is(err, syscall.ESRCH) {

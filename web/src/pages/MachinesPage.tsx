@@ -434,6 +434,7 @@ export function MachinesPage() {
   const [actionError, setActionError] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [busyHubId, setBusyHubId] = useState<string | null>(null);
+  const [busyExitId, setBusyExitId] = useState<string | null>(null);
   const [topologyBusy, setTopologyBusy] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [dnsNode, setDnsNode] = useState<VPNNode | null>(null);
@@ -576,6 +577,56 @@ export function MachinesPage() {
     }
   }
 
+  async function toggleExitNode(node: VPNNode) {
+    if (!orgId) {
+      return;
+    }
+    setBusyExitId(node.id);
+    setActionError("");
+    try {
+      await api.updateNode(orgId, node.id, {
+        is_exit_node: !node.is_exit_node,
+      });
+      await loadNodes();
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to update exit node role.",
+      );
+    } finally {
+      setBusyExitId(null);
+    }
+  }
+
+  async function updateExitNode(node: VPNNode, exitNodeId: string) {
+    if (!orgId) {
+      return;
+    }
+    setBusyExitId(node.id);
+    setActionError("");
+    try {
+      const updated = await api.updateNode(orgId, node.id, {
+        exit_node_id: exitNodeId,
+      });
+      setNodes((previous) =>
+        previous.map((item) =>
+          item.id === node.id
+            ? { ...item, ...updated, exit_node_id: exitNodeId }
+            : item,
+        ),
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to update exit node.",
+      );
+    } finally {
+      setBusyExitId(null);
+    }
+  }
+
   async function handleDelete() {
     if (!orgId || !nodeToDelete) {
       return;
@@ -600,6 +651,9 @@ export function MachinesPage() {
     (node) => node.authorized && Boolean(node.is_hub),
   );
   const hasAuthorizedHub = authorizedHubs.length > 0;
+  const authorizedExitNodes = nodes.filter(
+    (node) => node.authorized && Boolean(node.is_exit_node),
+  );
 
   return (
     <Box>
@@ -778,6 +832,12 @@ export function MachinesPage() {
                 const online = isNodeOnline(node);
                 const connection = connectionBadge(node, nodes);
                 const nearestLatency = nearestHubLatency(node);
+                const currentExitNode = node.exit_node_id
+                  ? nodes.find((candidate) => candidate.id === node.exit_node_id)
+                  : undefined;
+                const hasAuthorizedExitNode = authorizedExitNodes.some(
+                  (exitNode) => exitNode.id !== node.id,
+                );
                 return (
                   <Table.Row key={node.id}>
                     <Table.Cell>
@@ -802,23 +862,34 @@ export function MachinesPage() {
                     </Table.Cell>
                     <Table.Cell>
                       <VStack align="flex-start" gap="1.5">
-                        <Badge
-                          size="sm"
-                          variant="subtle"
-                          colorPalette={
-                            node.is_hub
-                              ? "purple"
+                        <Flex align="center" gap="1.5" wrap="wrap">
+                          <Badge
+                            size="sm"
+                            variant="subtle"
+                            colorPalette={
+                              node.is_hub
+                                ? "purple"
+                                : topologyMode === "hub-spoke"
+                                  ? "blue"
+                                  : "gray"
+                            }
+                          >
+                            {node.is_hub
+                              ? "Hub"
                               : topologyMode === "hub-spoke"
-                                ? "blue"
-                                : "gray"
-                          }
-                        >
-                          {node.is_hub
-                            ? "Hub"
-                            : topologyMode === "hub-spoke"
-                              ? "Spoke"
-                              : "Peer"}
-                        </Badge>
+                                ? "Spoke"
+                                : "Peer"}
+                          </Badge>
+                          {node.is_exit_node ? (
+                            <Badge
+                              size="sm"
+                              variant="subtle"
+                              colorPalette="teal"
+                            >
+                              Exit Node
+                            </Badge>
+                          ) : null}
+                        </Flex>
                         {topologyMode === "hub-spoke" && !node.is_hub ? (
                           <NativeSelect.Root
                             size="xs"
@@ -840,6 +911,49 @@ export function MachinesPage() {
                                 .map((hub) => (
                                   <option key={hub.id} value={hub.id}>
                                     {hub.name || hub.hostname || hub.id}
+                                  </option>
+                                ))}
+                            </NativeSelect.Field>
+                            <NativeSelect.Indicator />
+                          </NativeSelect.Root>
+                        ) : null}
+                        {!node.is_exit_node &&
+                        (hasAuthorizedExitNode || node.exit_node_id) ? (
+                          <NativeSelect.Root
+                            size="xs"
+                            width="170px"
+                            disabled={busyExitId === node.id}
+                          >
+                            <NativeSelect.Field
+                              aria-label={`Exit node for ${
+                                node.name || node.hostname || "machine"
+                              }`}
+                              value={node.exit_node_id ?? ""}
+                              onChange={(event) =>
+                                void updateExitNode(node, event.target.value)
+                              }
+                            >
+                              <option value="">Exit: None</option>
+                              {node.exit_node_id &&
+                              !authorizedExitNodes.some(
+                                (exitNode) =>
+                                  exitNode.id === node.exit_node_id &&
+                                  exitNode.id !== node.id,
+                              ) ? (
+                                <option value={node.exit_node_id} disabled>
+                                  {currentExitNode?.name ||
+                                    currentExitNode?.hostname ||
+                                    node.exit_node_id}{" "}
+                                  (unavailable)
+                                </option>
+                              ) : null}
+                              {authorizedExitNodes
+                                .filter((exitNode) => exitNode.id !== node.id)
+                                .map((exitNode) => (
+                                  <option key={exitNode.id} value={exitNode.id}>
+                                    {exitNode.name ||
+                                      exitNode.hostname ||
+                                      exitNode.id}
                                   </option>
                                 ))}
                             </NativeSelect.Field>
@@ -931,6 +1045,15 @@ export function MachinesPage() {
                           onClick={() => void toggleHub(node)}
                         >
                           {node.is_hub ? "Demote Hub" : "Make Hub"}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          colorPalette={node.is_exit_node ? "orange" : "teal"}
+                          loading={busyExitId === node.id}
+                          onClick={() => void toggleExitNode(node)}
+                        >
+                          {node.is_exit_node ? "Remove Exit" : "Make Exit"}
                         </Button>
                         <Button
                           size="xs"

@@ -18,7 +18,7 @@ import (
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  vpnclient up --server <url> --auth-key <key> [--iface wg0] [--port 51820] [--relay-port 51821] [--endpoint host:port] [--stun host:port] [--direct-timeout 15s] [--state-dir /var/lib/managed-vpn] [--sync-interval 5s] [--dns] [--dns-addr host:port] [--dns-upstream ip[:port],...]
+  vpnclient up --server <url> --auth-key <key> [--iface wg0] [--port 51820] [--relay-port 51821] [--endpoint host:port] [--stun host:port] [--direct-timeout 15s] [--state-dir /var/lib/managed-vpn] [--sync-interval 5s] [--dns] [--dns-addr host:port] [--dns-upstream ip[:port],...] [--exit-egress-iface <iface>]
   vpnclient down [--iface wg0]
   vpnclient status [--iface wg0] [--state-dir /var/lib/managed-vpn]
 `)
@@ -70,20 +70,21 @@ func main() {
 func runUp(args []string) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	var (
-		serverURL     string
-		authKey       string
-		hostname      string
-		iface         string
-		port          int
-		relayPort     int
-		endpoint      string
-		stunServers   stringSliceFlag
-		directTimeout time.Duration
-		stateDir      string
-		syncInterval  time.Duration
-		dnsEnabled    bool
-		dnsAddr       string
-		dnsUpstream   string
+		serverURL       string
+		authKey         string
+		hostname        string
+		iface           string
+		port            int
+		relayPort       int
+		endpoint        string
+		stunServers     stringSliceFlag
+		directTimeout   time.Duration
+		stateDir        string
+		syncInterval    time.Duration
+		dnsEnabled      bool
+		dnsAddr         string
+		dnsUpstream     string
+		exitEgressIface string
 	)
 	fs.StringVar(&serverURL, "server", "", "control plane base URL")
 	fs.StringVar(&authKey, "auth-key", "", "pre-auth key for node registration")
@@ -99,6 +100,7 @@ func runUp(args []string) error {
 	fs.BoolVar(&dnsEnabled, "dns", false, "explicitly enable the local DNS resolver")
 	fs.StringVar(&dnsAddr, "dns-addr", "", "DNS resolver listen address (defaults to <mesh_ip>:53 when enabled)")
 	fs.StringVar(&dnsUpstream, "dns-upstream", "", "comma-separated upstream DNS resolvers ip[:port]")
+	fs.StringVar(&exitEgressIface, "exit-egress-iface", "", "WAN interface for Exit Node traffic (auto-detected if empty)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -121,21 +123,22 @@ func runUp(args []string) error {
 	}
 
 	cfg := vpn.DaemonConfig{
-		ServerURL:     serverURL,
-		AuthKey:       authKey,
-		Hostname:      hostname,
-		Interface:     iface,
-		ListenPort:    port,
-		RelayPort:     relayPort,
-		Endpoint:      endpoint,
-		STUNServers:   []string(stunServers),
-		DirectTimeout: directTimeout,
-		StateDir:      stateDir,
-		SyncInterval:  syncInterval,
-		MTU:           vpn.DefaultMTU,
-		DNSEnabled:    dnsEnabled,
-		DNSAddr:       dnsAddr,
-		DNSResolvers:  dnsResolvers,
+		ServerURL:       serverURL,
+		AuthKey:         authKey,
+		Hostname:        hostname,
+		Interface:       iface,
+		ListenPort:      port,
+		RelayPort:       relayPort,
+		Endpoint:        endpoint,
+		STUNServers:     []string(stunServers),
+		DirectTimeout:   directTimeout,
+		StateDir:        stateDir,
+		SyncInterval:    syncInterval,
+		MTU:             vpn.DefaultMTU,
+		DNSEnabled:      dnsEnabled,
+		DNSAddr:         dnsAddr,
+		DNSResolvers:    dnsResolvers,
+		ExitEgressIface: exitEgressIface,
 	}
 	daemon := vpn.NewDaemon(
 		cfg,
@@ -143,6 +146,7 @@ func runUp(args []string) error {
 		vpn.NewWireGuardManager(),
 		vpn.NewControlClient(serverURL),
 	)
+	daemon.ExitNode = vpn.NewNFTablesExitNodeManager()
 	daemon.Logf = log.Printf
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -172,6 +176,8 @@ type statusOutput struct {
 	State        *vpn.State `json:"state,omitempty"`
 	TopologyMode string     `json:"topology_mode,omitempty"`
 	IsHub        bool       `json:"is_hub"`
+	IsExitNode   bool       `json:"is_exit_node"`
+	ExitNodeID   string     `json:"exit_node_id"`
 	Role         string     `json:"role,omitempty"`
 	DNSEnabled   bool       `json:"dns_enabled"`
 	DNSAddr      string     `json:"dns_addr"`
@@ -201,6 +207,8 @@ func runStatus(args []string) error {
 		out.State = &redacted
 		out.TopologyMode = st.TopologyMode
 		out.IsHub = st.IsHub
+		out.IsExitNode = st.IsExitNode
+		out.ExitNodeID = st.ExitNodeID
 		out.DNSEnabled = st.DNSEnabled
 		out.DNSAddr = st.DNSAddr
 		if st.DNSResolvers != nil {

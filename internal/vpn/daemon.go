@@ -27,36 +27,40 @@ const (
 
 // DaemonConfig configures a VPN node daemon.
 type DaemonConfig struct {
-	ServerURL     string
-	AuthKey       string
-	Hostname      string
-	Interface     string
-	ListenPort    int
-	Endpoint      string
-	StateDir      string
-	SyncInterval  time.Duration
-	MTU           int
-	RelayPort     int
-	STUNServers   []string
-	DirectTimeout time.Duration
-	DNSEnabled    bool
-	DNSAddr       string
-	DNSResolvers  []string
+	ServerURL       string
+	AuthKey         string
+	Hostname        string
+	Interface       string
+	ListenPort      int
+	Endpoint        string
+	StateDir        string
+	SyncInterval    time.Duration
+	MTU             int
+	RelayPort       int
+	STUNServers     []string
+	DirectTimeout   time.Duration
+	DNSEnabled      bool
+	DNSAddr         string
+	DNSResolvers    []string
+	ExitEgressIface string
 }
 
 // Daemon reconciles the local WireGuard interface and routes with the control
 // plane. Its dependencies are interfaces so tests can mock kernel operations.
 type Daemon struct {
-	Links   LinkManager
-	WG      WGManager
-	Control *ControlClient
-	Config  DaemonConfig
-	Logf    func(format string, args ...any)
+	Links    LinkManager
+	WG       WGManager
+	Control  *ControlClient
+	ExitNode ExitNodeManager
+	Config   DaemonConfig
+	Logf     func(format string, args ...any)
 
 	state      *State
 	privateKey wgtypes.Key
 
 	forwardingEnabled bool
+	exitNodeActive    bool
+	exitNodeKey       string
 	configured        bool
 	hasPeers          bool
 	lastPeers         []PeerConfig
@@ -188,6 +192,43 @@ func (d *Daemon) ensureIPForwarding(isHub bool) {
 	d.forwardingEnabled = true
 }
 
+// reconcileExitNode enables or disables the Exit Node data plane to match the
+// control plane state. Enabling is idempotent and only re-applies nftables
+// rules when the interface or organization CIDR parameters change.
+func (d *Daemon) reconcileExitNode(isExitNode bool, orgCIDR string) {
+	if !isExitNode {
+		if !d.exitNodeActive {
+			return
+		}
+		if d.ExitNode != nil {
+			if err := d.ExitNode.DisableExitNode(); err != nil {
+				d.logf("warning: failed to disable exit node: %v", err)
+			}
+		}
+		d.exitNodeActive = false
+		d.exitNodeKey = ""
+		return
+	}
+
+	d.ensureIPForwarding(true)
+	wgIface := d.Config.Interface
+	egressIface := d.Config.ExitEgressIface
+	key := wgIface + "\x00" + egressIface + "\x00" + orgCIDR
+	if d.exitNodeActive && d.exitNodeKey == key {
+		return
+	}
+	if d.ExitNode == nil {
+		d.logf("warning: exit node manager is not configured")
+		return
+	}
+	if err := d.ExitNode.EnableExitNode(wgIface, egressIface, orgCIDR); err != nil {
+		d.logf("warning: failed to enable exit node: %v", err)
+		return
+	}
+	d.exitNodeActive = true
+	d.exitNodeKey = key
+}
+
 // CurrentState returns a copy of the daemon's current persisted state, or nil
 // if registration has not completed.
 func (d *Daemon) CurrentState() *State {
@@ -277,6 +318,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 			DNSResolvers: append([]string(nil), resp.DNSResolvers...),
 			TopologyMode: resp.TopologyMode,
 			IsHub:        resp.IsHub,
+			IsExitNode:   resp.IsExitNode,
+			ExitNodeID:   resp.ExitNodeID,
 		}
 		if err := SaveState(cfg.StateDir, state); err != nil {
 			return fmt.Errorf("save state: %w", err)
@@ -313,6 +356,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 
 	if registerResp != nil {
 		d.reconcileDNS(registerResp.DNSEnabled, registerResp.DNSDomain, registerResp.DNSRecords, registerResp.DNSResolvers)
+		d.reconcileExitNode(registerResp.IsExitNode, state.OrgCIDR)
 	}
 
 	// Apply peers returned by initial registration immediately so connectivity
@@ -411,7 +455,14 @@ func routesFor(orgCIDR string, peers []PeerConfig, authorized bool) []string {
 		return []string{}
 	}
 	seen := make(map[string]struct{})
-	add := func(cidr string) {
+	addNormalized := func(normalized string) {
+		if _, ok := seen[normalized]; ok {
+			return
+		}
+		seen[normalized] = struct{}{}
+	}
+	var add func(cidr string)
+	add = func(cidr string) {
 		cidr = strings.TrimSpace(cidr)
 		if cidr == "" {
 			return
@@ -421,10 +472,14 @@ func routesFor(orgCIDR string, peers []PeerConfig, authorized bool) []string {
 			return
 		}
 		normalized := (&net.IPNet{IP: ipn.IP.Mask(ipn.Mask), Mask: ipn.Mask}).String()
-		if _, ok := seen[normalized]; ok {
+		if normalized == "0.0.0.0/0" {
+			// Preserve the host's default gateway by splitting the default
+			// route into two more-specific halves.
+			addNormalized("0.0.0.0/1")
+			addNormalized("128.0.0.0/1")
 			return
 		}
-		seen[normalized] = struct{}{}
+		addNormalized(normalized)
 	}
 	add(orgCIDR)
 	for _, p := range peers {
@@ -733,6 +788,14 @@ func (d *Daemon) syncOnce(ctx context.Context) error {
 		d.state.IsHub = resp.IsHub
 		stateChanged = true
 	}
+	if resp.IsExitNode != d.state.IsExitNode {
+		d.state.IsExitNode = resp.IsExitNode
+		stateChanged = true
+	}
+	if resp.ExitNodeID != d.state.ExitNodeID {
+		d.state.ExitNodeID = resp.ExitNodeID
+		stateChanged = true
+	}
 	if stateChanged {
 		if err := SaveState(d.Config.StateDir, d.state); err != nil {
 			return fmt.Errorf("save updated state: %w", err)
@@ -742,6 +805,7 @@ func (d *Daemon) syncOnce(ctx context.Context) error {
 	d.reconcileDNS(resp.DNSEnabled, resp.DNSDomain, resp.DNSRecords, resp.DNSResolvers)
 
 	d.ensureIPForwarding(resp.IsHub)
+	d.reconcileExitNode(resp.IsExitNode, d.state.OrgCIDR)
 
 	if len(d.Config.STUNServers) == 0 && len(resp.STUNServers) > 0 {
 		d.stunServers = append([]string(nil), resp.STUNServers...)
@@ -804,6 +868,15 @@ func (d *Daemon) syncOnce(ctx context.Context) error {
 }
 
 func (d *Daemon) teardown() {
+	if d.exitNodeActive {
+		if d.ExitNode != nil {
+			if err := d.ExitNode.DisableExitNode(); err != nil {
+				d.logf("warning: failed to disable exit node during teardown: %v", err)
+			}
+		}
+		d.exitNodeActive = false
+		d.exitNodeKey = ""
+	}
 	d.dnsMu.Lock()
 	dnsResolver := d.dnsResolver
 	d.dnsResolver = nil

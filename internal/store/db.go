@@ -254,7 +254,12 @@ ALTER TABLE nodes ADD COLUMN dns_resolvers TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE nodes ADD COLUMN interface_ips TEXT NOT NULL DEFAULT '{}';
 `
 
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4}
+const schemaV5 = `
+ALTER TABLE nodes ADD COLUMN is_exit_node INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN exit_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL;
+`
+
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
 
 func (s *Store) migrate(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)

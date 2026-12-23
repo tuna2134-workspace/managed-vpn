@@ -1718,3 +1718,199 @@ func TestDNSResolverAndInterfaceIPsAPI(t *testing.T) {
 		t.Errorf("unauthorized sync dns_records should encode as [], got %s", data)
 	}
 }
+
+func TestExitNodeSupportAPI(t *testing.T) {
+	env := newTestEnv(t)
+	adminClient := newClient(t)
+	_, orgA := env.setupAdmin(adminClient)
+	orgB := env.createOrg(adminClient, "Exit Beta", "exit-beta")
+
+	_, rawKeyA := env.createKey(adminClient, orgA.ID, true)
+	_, rawKeyB := env.createKey(adminClient, orgB.ID, true)
+
+	register := func(key, hostname string, seed byte) vpnRegisterResponse {
+		t.Helper()
+		resp, data := env.do(adminClient, http.MethodPost, "/api/v1/vpn/register", map[string]any{
+			"auth_key":    key,
+			"public_key":  wgPublicKey(seed),
+			"hostname":    hostname,
+			"listen_port": 51820,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s = %d %s", hostname, resp.StatusCode, data)
+		}
+		var out vpnRegisterResponse
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("decode register %s: %v", hostname, err)
+		}
+		return out
+	}
+	exitNode := register(rawKeyA, "exit-node", 61)
+	client := register(rawKeyA, "exit-client", 62)
+	other := register(rawKeyA, "exit-other", 63)
+	otherExit := register(rawKeyA, "exit-other-target", 64)
+	unauthExit := register(rawKeyA, "exit-unauth-target", 65)
+	orgBExit := register(rawKeyB, "exit-org-b", 66)
+
+	if exitNode.IsExitNode || exitNode.ExitNodeID != "" {
+		t.Fatalf("initial register exit fields = %+v, want false/empty", exitNode)
+	}
+
+	patchNode := func(orgID, nodeID string, body map[string]any) (int, []byte, store.Node) {
+		t.Helper()
+		resp, data := env.do(adminClient, http.MethodPatch, "/api/v1/orgs/"+orgID+"/nodes/"+nodeID, body)
+		var n store.Node
+		if resp.StatusCode == http.StatusOK {
+			if err := json.Unmarshal(data, &n); err != nil {
+				t.Fatalf("decode node patch: %v (%s)", err, data)
+			}
+		}
+		return resp.StatusCode, data, n
+	}
+
+	// Designate exit nodes in both organizations.
+	status, data, gotExit := patchNode(orgA.ID, exitNode.NodeID, map[string]any{"is_exit_node": true})
+	if status != http.StatusOK || !gotExit.IsExitNode || gotExit.ExitNodeID != "" {
+		t.Fatalf("promote exit node = %d %s (%+v)", status, data, gotExit)
+	}
+	for _, nodeID := range []string{otherExit.NodeID, unauthExit.NodeID} {
+		status, data, _ = patchNode(orgA.ID, nodeID, map[string]any{"is_exit_node": true})
+		if status != http.StatusOK {
+			t.Fatalf("promote %s = %d %s", nodeID, status, data)
+		}
+	}
+	status, data, _ = patchNode(orgB.ID, orgBExit.NodeID, map[string]any{"is_exit_node": true})
+	if status != http.StatusOK {
+		t.Fatalf("promote org B exit node = %d %s", status, data)
+	}
+
+	// Assign a client to an exit node.
+	status, data, gotClient := patchNode(orgA.ID, client.NodeID, map[string]any{"exit_node_id": exitNode.NodeID})
+	if status != http.StatusOK || gotClient.ExitNodeID != exitNode.NodeID || gotClient.IsExitNode {
+		t.Fatalf("assign exit node = %d %s (%+v)", status, data, gotClient)
+	}
+
+	// Mark one exit-node target unauthorized for the validation check.
+	status, data, _ = patchNode(orgA.ID, unauthExit.NodeID, map[string]any{"authorized": false})
+	if status != http.StatusOK {
+		t.Fatalf("unauthorize target = %d %s", status, data)
+	}
+
+	// Reject invalid exit_node_id selections with 400.
+	for _, tc := range []struct {
+		name   string
+		nodeID string
+		body   map[string]any
+	}{
+		{"self", client.NodeID, map[string]any{"exit_node_id": client.NodeID}},
+		{"non-exit target", client.NodeID, map[string]any{"exit_node_id": other.NodeID}},
+		{"unauthorized target", client.NodeID, map[string]any{"exit_node_id": unauthExit.NodeID}},
+		{"cross-org target", client.NodeID, map[string]any{"exit_node_id": orgBExit.NodeID}},
+		{"missing target", client.NodeID, map[string]any{"exit_node_id": "does-not-exist"}},
+		{"exit using exit", exitNode.NodeID, map[string]any{"exit_node_id": otherExit.NodeID}},
+		{"exit using self", exitNode.NodeID, map[string]any{"exit_node_id": exitNode.NodeID}},
+	} {
+		status, data, _ := patchNode(orgA.ID, tc.nodeID, tc.body)
+		if status != http.StatusBadRequest {
+			t.Fatalf("%s = %d %s, want 400", tc.name, status, data)
+		}
+	}
+
+	// Promoting a node to exit node clears its previously selected exit node.
+	status, data, promotedClient := patchNode(orgA.ID, client.NodeID, map[string]any{"is_exit_node": true})
+	if status != http.StatusOK || !promotedClient.IsExitNode || promotedClient.ExitNodeID != "" {
+		t.Fatalf("promote client = %d %s (%+v), want cleared exit_node_id", status, data, promotedClient)
+	}
+	status, data, restoredClient := patchNode(orgA.ID, client.NodeID, map[string]any{
+		"is_exit_node": false,
+		"exit_node_id": exitNode.NodeID,
+	})
+	if status != http.StatusOK || restoredClient.IsExitNode || restoredClient.ExitNodeID != exitNode.NodeID {
+		t.Fatalf("restore client = %d %s (%+v)", status, data, restoredClient)
+	}
+
+	syncNode := func(token string) vpnSyncResponse {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"listen_port": 51820})
+		req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/vpn/sync", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new sync request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("sync request: %v", err)
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("sync status = %d, body = %s", resp.StatusCode, data)
+		}
+		var out vpnSyncResponse
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("decode sync: %v", err)
+		}
+		return out
+	}
+	contains := func(values []string, want string) bool {
+		for _, v := range values {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	clientSync := syncNode(client.NodeToken)
+	if clientSync.IsExitNode {
+		t.Error("client sync is_exit_node = true, want false")
+	}
+	if clientSync.ExitNodeID != exitNode.NodeID {
+		t.Errorf("client sync exit_node_id = %q, want %q", clientSync.ExitNodeID, exitNode.NodeID)
+	}
+	var exitPeer *peerConfig
+	for i := range clientSync.Peers {
+		if clientSync.Peers[i].NodeID == exitNode.NodeID {
+			exitPeer = &clientSync.Peers[i]
+		}
+	}
+	if exitPeer == nil {
+		t.Fatalf("client sync peers missing exit node: %+v", clientSync.Peers)
+	}
+	if !exitPeer.IsExitNode {
+		t.Error("exit node peer is_exit_node = false, want true")
+	}
+	if !contains(exitPeer.AllowedIPs, "0.0.0.0/0") {
+		t.Errorf("exit node peer allowed_ips = %v, want 0.0.0.0/0", exitPeer.AllowedIPs)
+	}
+
+	exitSync := syncNode(exitNode.NodeToken)
+	if !exitSync.IsExitNode || exitSync.ExitNodeID != "" {
+		t.Errorf("exit node sync = is_exit_node %v exit_node_id %q, want true/empty", exitSync.IsExitNode, exitSync.ExitNodeID)
+	}
+	clientSeen := false
+	for _, p := range exitSync.Peers {
+		if p.NodeID == client.NodeID {
+			clientSeen = true
+		}
+	}
+	if !clientSeen {
+		t.Errorf("exit node sync peers missing client: %+v", exitSync.Peers)
+	}
+
+	// Demoting the exit node clears the client's selection in the sync response.
+	status, data, demotedExit := patchNode(orgA.ID, exitNode.NodeID, map[string]any{"is_exit_node": false})
+	if status != http.StatusOK || demotedExit.IsExitNode {
+		t.Fatalf("demote exit node = %d %s (%+v)", status, data, demotedExit)
+	}
+	clientSync = syncNode(client.NodeToken)
+	if clientSync.ExitNodeID != "" {
+		t.Errorf("client sync exit_node_id after demotion = %q, want empty", clientSync.ExitNodeID)
+	}
+	for _, p := range clientSync.Peers {
+		if contains(p.AllowedIPs, "0.0.0.0/0") {
+			t.Errorf("peer %s still carries 0.0.0.0/0 after exit node demotion", p.NodeID)
+		}
+	}
+}

@@ -102,6 +102,8 @@ export interface VPNNode {
   authorized: boolean;
   is_hub?: boolean;
   hub_node_id?: string;
+  is_exit_node?: boolean;
+  exit_node_id?: string;
   local_endpoints?: string[];
   relay_port?: number;
   hub_latencies?: Record<string, number>;
@@ -331,6 +333,8 @@ export const api = {
       allowed_ips: string[];
       is_hub: boolean;
       hub_node_id: string;
+      is_exit_node: boolean;
+      exit_node_id: string;
       dns_enabled: boolean;
       dns_resolvers: string[];
     }>,

@@ -134,11 +134,12 @@ const nodeColumns = `id, org_id, COALESCE(user_id, ''), name, hostname, public_k
 	token_hash, mesh_ip, endpoint, listen_port, allowed_ips, tags, is_hub,
 	COALESCE(hub_node_id, ''), authorized, ephemeral, last_seen_at, rx_bytes,
 	tx_bytes, created_at, local_endpoints, relay_port, hub_latencies,
-	connection_mode, relay_hub_id, dns_enabled, dns_resolvers, interface_ips`
+	connection_mode, relay_hub_id, dns_enabled, dns_resolvers, interface_ips,
+	is_exit_node, COALESCE(exit_node_id, '')`
 
 func scanNode(sc rowScanner) (*Node, error) {
 	var n Node
-	var isHub, authorized, ephemeral, dnsEnabled int
+	var isHub, authorized, ephemeral, dnsEnabled, isExitNode int
 	var allowedRaw, tagsRaw, localEndpointsRaw, hubLatenciesRaw string
 	var dnsResolversRaw, interfaceIPsRaw string
 	if err := sc.Scan(
@@ -148,6 +149,7 @@ func scanNode(sc rowScanner) (*Node, error) {
 		&n.TxBytes, &n.CreatedAt, &localEndpointsRaw, &n.RelayPort,
 		&hubLatenciesRaw, &n.ConnectionMode, &n.RelayHubID,
 		&dnsEnabled, &dnsResolversRaw, &interfaceIPsRaw,
+		&isExitNode, &n.ExitNodeID,
 	); err != nil {
 		return nil, err
 	}
@@ -182,6 +184,7 @@ func scanNode(sc rowScanner) (*Node, error) {
 	n.DNSResolvers = dnsResolvers
 	n.InterfaceIPs = interfaceIPs
 	n.IsHub = isHub != 0
+	n.IsExitNode = isExitNode != 0
 	n.DNSEnabled = dnsEnabled != 0
 	n.Authorized = authorized != 0
 	n.Ephemeral = ephemeral != 0
@@ -313,15 +316,16 @@ func (s *Store) RegisterNodeWithPreAuthKey(ctx context.Context, keyID string, no
 			mesh_ip, endpoint, listen_port, allowed_ips, tags, is_hub, hub_node_id,
 			authorized, ephemeral, last_seen_at, rx_bytes, tx_bytes, created_at,
 			local_endpoints, relay_port, hub_latencies, connection_mode, relay_hub_id,
-			dns_enabled, dns_resolvers, interface_ips)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			dns_enabled, dns_resolvers, interface_ips, is_exit_node, exit_node_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		node.ID, node.OrgID, nullString(node.UserID), node.Name, node.Hostname,
 		node.PublicKey, node.TokenHash, node.MeshIP, node.Endpoint, node.ListenPort,
 		allowedIPs, tags, boolToInt(node.IsHub), nullString(node.HubNodeID),
 		boolToInt(node.Authorized), boolToInt(node.Ephemeral),
 		node.LastSeenAt, node.RxBytes, node.TxBytes, node.CreatedAt,
 		localEndpoints, node.RelayPort, hubLatencies, node.ConnectionMode, node.RelayHubID,
-		boolToInt(node.DNSEnabled), dnsResolvers, interfaceIPs)
+		boolToInt(node.DNSEnabled), dnsResolvers, interfaceIPs,
+		boolToInt(node.IsExitNode), nullString(node.ExitNodeID))
 	if err != nil {
 		return nil, fmt.Errorf("store: register node: %w", err)
 	}
@@ -430,15 +434,16 @@ func (s *Store) RegisterNode(ctx context.Context, node *Node) (*Node, error) {
 			mesh_ip, endpoint, listen_port, allowed_ips, tags, is_hub, hub_node_id,
 			authorized, ephemeral, last_seen_at, rx_bytes, tx_bytes, created_at,
 			local_endpoints, relay_port, hub_latencies, connection_mode, relay_hub_id,
-			dns_enabled, dns_resolvers, interface_ips)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			dns_enabled, dns_resolvers, interface_ips, is_exit_node, exit_node_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		node.ID, node.OrgID, nullString(node.UserID), node.Name, node.Hostname,
 		node.PublicKey, node.TokenHash, node.MeshIP, node.Endpoint, node.ListenPort,
 		allowedIPs, tags, boolToInt(node.IsHub), nullString(node.HubNodeID),
 		boolToInt(node.Authorized), boolToInt(node.Ephemeral),
 		node.LastSeenAt, node.RxBytes, node.TxBytes, node.CreatedAt,
 		localEndpoints, node.RelayPort, hubLatencies, node.ConnectionMode, node.RelayHubID,
-		boolToInt(node.DNSEnabled), dnsResolvers, interfaceIPs)
+		boolToInt(node.DNSEnabled), dnsResolvers, interfaceIPs,
+		boolToInt(node.IsExitNode), nullString(node.ExitNodeID))
 	if err != nil {
 		return nil, fmt.Errorf("store: register node: %w", err)
 	}
@@ -598,16 +603,116 @@ func (s *Store) ListActivePeersForNode(ctx context.Context, nodeID string) ([]No
 	if err != nil {
 		return nil, err
 	}
-	if org.TopologyMode != "hub-spoke" {
-		return nodes, nil
+	var peers []Node
+	switch {
+	case org.TopologyMode != "hub-spoke":
+		peers = nodes
+	case self.IsHub:
+		peers = hubSpokeHubPeers(self, org, nodes)
+	case self.HubNodeID != "":
+		peers = hubSpokePinnedSpokePeers(self, org, nodes)
+	default:
+		peers = hubSpokeUnpinnedSpokePeers(self, org, nodes)
 	}
-	if self.IsHub {
-		return hubSpokeHubPeers(self, org, nodes), nil
+	return applyExitNodePeers(self, nodes, peers), nil
+}
+
+const exitNodeDefaultRoute = "0.0.0.0/0"
+
+func stripAllowedIP(allowed []string, cidr string) []string {
+	out := make([]string, 0, len(allowed))
+	for _, v := range allowed {
+		if v == cidr {
+			continue
+		}
+		out = append(out, v)
 	}
-	if self.HubNodeID != "" {
-		return hubSpokePinnedSpokePeers(self, org, nodes), nil
+	return out
+}
+
+// applyExitNodePeers applies Exit Node routing rules to the computed peer
+// list: a client using an exit node gets that exit node as a peer carrying
+// 0.0.0.0/0, and an exit node gets every authorized client using it as a peer.
+func applyExitNodePeers(self *Node, nodes, peers []Node) []Node {
+	if !self.IsExitNode && self.ExitNodeID != "" {
+		var exit *Node
+		for i := range nodes {
+			if nodes[i].ID == self.ExitNodeID && nodes[i].IsExitNode {
+				exit = &nodes[i]
+				break
+			}
+		}
+		if exit != nil {
+			idx := -1
+			for i := range peers {
+				if peers[i].ID == exit.ID {
+					idx = i
+					break
+				}
+			}
+			// Only the target exit node may carry the default route.
+			for i := range peers {
+				if peers[i].ID == exit.ID {
+					continue
+				}
+				peers[i] = copyNodeWithAllowedIPs(peers[i], stripAllowedIP(peers[i].AllowedIPs, exitNodeDefaultRoute))
+			}
+			if idx >= 0 {
+				seen := make(map[string]struct{})
+				allowed := appendUniqueStrings([]string{}, seen, peers[idx].AllowedIPs...)
+				allowed = appendUniqueStrings(allowed, seen, exitNodeDefaultRoute)
+				peers[idx] = copyNodeWithAllowedIPs(peers[idx], allowed)
+			} else {
+				used := make(map[string]struct{})
+				for _, p := range peers {
+					for _, a := range p.AllowedIPs {
+						used[a] = struct{}{}
+					}
+				}
+				seen := map[string]struct{}{exitNodeDefaultRoute: {}}
+				allowed := []string{exitNodeDefaultRoute}
+				for _, a := range exit.AllowedIPs {
+					if _, dup := used[a]; dup {
+						continue
+					}
+					allowed = appendUniqueStrings(allowed, seen, a)
+				}
+				peers = append(peers, copyNodeWithAllowedIPs(*exit, allowed))
+			}
+		}
 	}
-	return hubSpokeUnpinnedSpokePeers(self, org, nodes), nil
+	if self.IsExitNode {
+		present := make(map[string]struct{}, len(peers)+1)
+		used := make(map[string]struct{})
+		for _, p := range peers {
+			present[p.ID] = struct{}{}
+			for _, a := range p.AllowedIPs {
+				used[a] = struct{}{}
+			}
+		}
+		for _, n := range nodes {
+			if n.ExitNodeID != self.ID {
+				continue
+			}
+			if _, ok := present[n.ID]; ok {
+				continue
+			}
+			allowed := make([]string, 0, len(n.AllowedIPs))
+			seen := make(map[string]struct{})
+			for _, a := range n.AllowedIPs {
+				if _, dup := used[a]; dup {
+					continue
+				}
+				allowed = appendUniqueStrings(allowed, seen, a)
+			}
+			peers = append(peers, copyNodeWithAllowedIPs(n, allowed))
+			present[n.ID] = struct{}{}
+			for _, a := range allowed {
+				used[a] = struct{}{}
+			}
+		}
+	}
+	return peers
 }
 
 func appendUniqueStrings(dst []string, seen map[string]struct{}, values ...string) []string {
@@ -847,8 +952,10 @@ func (s *Store) UpdateNodeSync(ctx context.Context, nodeID, endpoint string, lis
 }
 
 // UpdateNode updates administrative node fields (name, authorized, tags,
-// allowed_ips, hub designation and hub pin). Demoting a hub clears
-// hub_node_id on all nodes in the same organization referencing it.
+// allowed_ips, hub designation and hub pin, exit node designation). Demoting a
+// hub clears hub_node_id on all nodes in the same organization referencing it;
+// demoting an exit node clears exit_node_id on all nodes in the same
+// organization referencing it.
 func (s *Store) UpdateNode(ctx context.Context, node *Node) error {
 	if node == nil {
 		return errors.New("store: nil node")
@@ -884,11 +991,12 @@ func (s *Store) UpdateNode(ctx context.Context, node *Node) error {
 	res, err := tx.ExecContext(ctx, `
 		UPDATE nodes
 		SET name = ?, authorized = ?, tags = ?, allowed_ips = ?, is_hub = ?, hub_node_id = ?,
-			dns_enabled = ?, dns_resolvers = ?
+			dns_enabled = ?, dns_resolvers = ?, is_exit_node = ?, exit_node_id = ?
 		WHERE id = ?`,
 		node.Name, boolToInt(node.Authorized), tags, allowedIPs,
 		boolToInt(node.IsHub), nullString(node.HubNodeID),
-		boolToInt(node.DNSEnabled), dnsResolvers, node.ID)
+		boolToInt(node.DNSEnabled), dnsResolvers,
+		boolToInt(node.IsExitNode), nullString(node.ExitNodeID), node.ID)
 	if err != nil {
 		return fmt.Errorf("store: update node: %w", err)
 	}
@@ -900,6 +1008,13 @@ func (s *Store) UpdateNode(ctx context.Context, node *Node) error {
 			UPDATE nodes SET hub_node_id = NULL
 			WHERE org_id = ? AND hub_node_id = ?`, orgID, node.ID); err != nil {
 			return fmt.Errorf("store: clear spoke hub references: %w", err)
+		}
+	}
+	if !node.IsExitNode {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE nodes SET exit_node_id = NULL
+			WHERE org_id = ? AND exit_node_id = ?`, orgID, node.ID); err != nil {
+			return fmt.Errorf("store: clear exit node references: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

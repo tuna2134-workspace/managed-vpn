@@ -1854,3 +1854,282 @@ func TestSchemaV4DNSAndInterfaceIPs(t *testing.T) {
 		t.Errorf("authorized orgB nodes = %+v, want only other", authorizedB)
 	}
 }
+
+func TestSchemaV5ExitNodeColumns(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	hasColumn := func(table, column string) bool {
+		t.Helper()
+		rows, err := s.DB().QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+		if err != nil {
+			t.Fatalf("PRAGMA table_info(%s): %v", table, err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt any
+			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+				t.Fatalf("scan table_info: %v", err)
+			}
+			if name == column {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, column := range []string{"is_exit_node", "exit_node_id"} {
+		if !hasColumn("nodes", column) {
+			t.Errorf("nodes missing %s column", column)
+		}
+	}
+
+	org := mustOrg(t, s, "Exit Schema Org", "exit-schema-org", "")
+	n := mustNode(t, s, org.ID, "exit-schema-node")
+	if n.IsExitNode || n.ExitNodeID != "" {
+		t.Errorf("new node exit fields = is_exit_node %v exit_node_id %q, want false/empty", n.IsExitNode, n.ExitNodeID)
+	}
+	loaded, err := s.GetNodeByID(ctx, n.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID: %v", err)
+	}
+	if loaded.IsExitNode || loaded.ExitNodeID != "" {
+		t.Errorf("loaded node exit fields = is_exit_node %v exit_node_id %q, want false/empty", loaded.IsExitNode, loaded.ExitNodeID)
+	}
+}
+
+func TestExitNodePromoteDemoteClearsClientReferences(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	org := mustOrg(t, s, "Exit Org", "exit-org", "")
+	exitNode := mustNode(t, s, org.ID, "exit-node")
+	client := mustNode(t, s, org.ID, "exit-client")
+
+	loadedExit, err := s.GetNodeByID(ctx, exitNode.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(exit): %v", err)
+	}
+	loadedExit.IsExitNode = true
+	loadedExit.ExitNodeID = ""
+	if err := s.UpdateNode(ctx, loadedExit); err != nil {
+		t.Fatalf("promote exit node: %v", err)
+	}
+	reloadedExit, err := s.GetNodeByID(ctx, exitNode.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(exit after promote): %v", err)
+	}
+	if !reloadedExit.IsExitNode || reloadedExit.ExitNodeID != "" {
+		t.Fatalf("promoted exit node = %+v, want is_exit_node true and empty exit_node_id", reloadedExit)
+	}
+
+	loadedClient, err := s.GetNodeByID(ctx, client.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(client): %v", err)
+	}
+	loadedClient.ExitNodeID = exitNode.ID
+	if err := s.UpdateNode(ctx, loadedClient); err != nil {
+		t.Fatalf("set client exit node: %v", err)
+	}
+	reloadedClient, err := s.GetNodeByID(ctx, client.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(client after update): %v", err)
+	}
+	if reloadedClient.ExitNodeID != exitNode.ID {
+		t.Fatalf("client exit_node_id = %q, want %q", reloadedClient.ExitNodeID, exitNode.ID)
+	}
+
+	// Demoting the exit node clears exit_node_id (to SQL NULL) on clients in
+	// the same organization.
+	reloadedExit.IsExitNode = false
+	if err := s.UpdateNode(ctx, reloadedExit); err != nil {
+		t.Fatalf("demote exit node: %v", err)
+	}
+	reloadedClient, err = s.GetNodeByID(ctx, client.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(client after demote): %v", err)
+	}
+	if reloadedClient.ExitNodeID != "" {
+		t.Errorf("client exit_node_id = %q after demotion, want empty", reloadedClient.ExitNodeID)
+	}
+	var isNull int
+	if err := s.DB().QueryRowContext(ctx, `SELECT exit_node_id IS NULL FROM nodes WHERE id = ?`, client.ID).Scan(&isNull); err != nil {
+		t.Fatalf("query client exit_node_id null: %v", err)
+	}
+	if isNull != 1 {
+		t.Errorf("client exit_node_id IS NULL = %d, want 1", isNull)
+	}
+}
+
+func TestListActivePeersForNodeExitNodeMeshAndHubSpoke(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	org := mustOrg(t, s, "Exit Peers Org", "exit-peers-org", "")
+	self := mustNode(t, s, org.ID, "exit-user")
+	exitNode := mustNode(t, s, org.ID, "exit-target")
+	other := mustNode(t, s, org.ID, "exit-other")
+	hub := mustNode(t, s, org.ID, "exit-hub")
+
+	update := func(nodeID string, mutate func(*Node)) *Node {
+		t.Helper()
+		n, err := s.GetNodeByID(ctx, nodeID)
+		if err != nil {
+			t.Fatalf("GetNodeByID(%s): %v", nodeID, err)
+		}
+		mutate(n)
+		if err := s.UpdateNode(ctx, n); err != nil {
+			t.Fatalf("UpdateNode(%s): %v", nodeID, err)
+		}
+		return n
+	}
+	update(exitNode.ID, func(n *Node) {
+		n.IsExitNode = true
+		n.ExitNodeID = ""
+		n.AllowedIPs = []string{"10.9.0.0/24"}
+	})
+	update(other.ID, func(n *Node) {
+		n.AllowedIPs = []string{"0.0.0.0/0", "10.8.0.0/24"}
+	})
+	update(self.ID, func(n *Node) {
+		n.ExitNodeID = exitNode.ID
+	})
+
+	peerByID := func(peers []Node) map[string]Node {
+		t.Helper()
+		out := make(map[string]Node, len(peers))
+		for _, p := range peers {
+			out[p.ID] = p
+		}
+		return out
+	}
+	hasIP := func(allowed []string, want string) bool {
+		for _, v := range allowed {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Mesh mode: the exit node is already a peer and receives 0.0.0.0/0; any
+	// default route on another peer is stripped.
+	meshPeers, err := s.ListActivePeersForNode(ctx, self.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode mesh: %v", err)
+	}
+	meshByID := peerByID(meshPeers)
+	ePeer, ok := meshByID[exitNode.ID]
+	if !ok {
+		t.Fatalf("mesh peers missing exit node: %+v", meshPeers)
+	}
+	if !hasIP(ePeer.AllowedIPs, "0.0.0.0/0") || !hasIP(ePeer.AllowedIPs, "10.9.0.0/24") {
+		t.Errorf("mesh exit peer allowed_ips = %v, want 0.0.0.0/0 and 10.9.0.0/24", ePeer.AllowedIPs)
+	}
+	if oPeer, ok := meshByID[other.ID]; !ok {
+		t.Errorf("mesh peers missing other node: %+v", meshPeers)
+	} else if hasIP(oPeer.AllowedIPs, "0.0.0.0/0") || !hasIP(oPeer.AllowedIPs, "10.8.0.0/24") {
+		t.Errorf("mesh other peer allowed_ips = %v, want 10.8.0.0/24 without default route", oPeer.AllowedIPs)
+	}
+
+	// Hub-spoke mode: pin self to a hub so the exit node is not part of the
+	// normal peer list; it must still be appended with 0.0.0.0/0.
+	if _, err := s.UpdateOrg(ctx, org.ID, org.Name, "hub-spoke"); err != nil {
+		t.Fatalf("UpdateOrg hub-spoke: %v", err)
+	}
+	update(hub.ID, func(n *Node) { n.IsHub = true })
+	update(self.ID, func(n *Node) { n.HubNodeID = hub.ID })
+
+	hubSpokePeers, err := s.ListActivePeersForNode(ctx, self.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode hub-spoke: %v", err)
+	}
+	hubSpokeByID := peerByID(hubSpokePeers)
+	if _, ok := hubSpokeByID[hub.ID]; !ok {
+		t.Errorf("hub-spoke peers missing pinned hub: %+v", hubSpokePeers)
+	}
+	ePeer, ok = hubSpokeByID[exitNode.ID]
+	if !ok {
+		t.Fatalf("hub-spoke peers missing exit node: %+v", hubSpokePeers)
+	}
+	if !hasIP(ePeer.AllowedIPs, "0.0.0.0/0") {
+		t.Errorf("hub-spoke exit peer allowed_ips = %v, want 0.0.0.0/0", ePeer.AllowedIPs)
+	}
+	for _, p := range hubSpokePeers {
+		if p.ID != exitNode.ID && hasIP(p.AllowedIPs, "0.0.0.0/0") {
+			t.Errorf("peer %s has 0.0.0.0/0, only exit node may carry default route", p.ID)
+		}
+	}
+}
+
+func TestExitNodeSeesClientsInHubSpoke(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	org := mustOrg(t, s, "Exit Client Org", "exit-client-org", "")
+	if _, err := s.UpdateOrg(ctx, org.ID, org.Name, "hub-spoke"); err != nil {
+		t.Fatalf("UpdateOrg hub-spoke: %v", err)
+	}
+	hub := mustNode(t, s, org.ID, "exit-see-hub")
+	exitNode := mustNode(t, s, org.ID, "exit-see-exit")
+	clientPinned := mustNode(t, s, org.ID, "exit-see-client-pinned")
+	clientUnpinned := mustNode(t, s, org.ID, "exit-see-client-unpinned")
+	unrelated := mustNode(t, s, org.ID, "exit-see-unrelated")
+
+	update := func(nodeID string, mutate func(*Node)) {
+		t.Helper()
+		n, err := s.GetNodeByID(ctx, nodeID)
+		if err != nil {
+			t.Fatalf("GetNodeByID(%s): %v", nodeID, err)
+		}
+		mutate(n)
+		if err := s.UpdateNode(ctx, n); err != nil {
+			t.Fatalf("UpdateNode(%s): %v", nodeID, err)
+		}
+	}
+	update(hub.ID, func(n *Node) { n.IsHub = true })
+	update(exitNode.ID, func(n *Node) {
+		n.IsExitNode = true
+		n.ExitNodeID = ""
+	})
+	update(clientPinned.ID, func(n *Node) {
+		n.ExitNodeID = exitNode.ID
+		n.HubNodeID = hub.ID
+		n.AllowedIPs = []string{"10.40.0.0/24"}
+	})
+	update(clientUnpinned.ID, func(n *Node) { n.ExitNodeID = exitNode.ID })
+
+	peers, err := s.ListActivePeersForNode(ctx, exitNode.ID)
+	if err != nil {
+		t.Fatalf("ListActivePeersForNode(exit): %v", err)
+	}
+	present := make(map[string]Node, len(peers))
+	for _, p := range peers {
+		present[p.ID] = p
+	}
+	if _, ok := present[hub.ID]; !ok {
+		t.Errorf("exit node peers missing hub: %+v", peers)
+	}
+	if _, ok := present[clientPinned.ID]; !ok {
+		t.Errorf("exit node peers missing pinned client: %+v", peers)
+	}
+	// No exact CIDR may be duplicated across peers.
+	seenCIDR := make(map[string]string)
+	for _, p := range peers {
+		for _, cidr := range p.AllowedIPs {
+			if prev, dup := seenCIDR[cidr]; dup {
+				t.Errorf("CIDR %q duplicated on peers %s and %s", cidr, prev, p.ID)
+			}
+			seenCIDR[cidr] = p.ID
+		}
+	}
+	if _, ok := seenCIDR["10.40.0.0/24"]; !ok {
+		t.Errorf("client extra allowed_ips 10.40.0.0/24 missing from exit node peers: %+v", peers)
+	}
+	if _, ok := present[clientUnpinned.ID]; !ok {
+		t.Errorf("exit node peers missing unpinned client: %+v", peers)
+	}
+	if _, ok := present[unrelated.ID]; ok {
+		t.Errorf("exit node peers unexpectedly include unrelated node: %+v", peers)
+	}
+}

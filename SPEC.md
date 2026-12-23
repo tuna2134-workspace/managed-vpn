@@ -238,3 +238,47 @@ Add to `nodes`:
   - `--dns-addr` (string, default `""`): listen address for DNS resolver; when empty and DNS is enabled, defaults to `net.JoinHostPort(meshIP, "53")`.
   - `--dns-upstream` (string, default `""`): comma-separated upstream DNS resolvers overriding control-plane `dns_resolvers` if set.
 - Uses `golang.org/x/net/dns/dnsmessage` (already in `go.mod`) — zero new external dependencies.
+
+
+## 9. Exit Node Support (`github.com/google/nftables`, Schema v5)
+
+### Overview
+Any authorized node in an organization can be arbitrarily designated as an **Exit Node** (`is_exit_node: true`), and any other non-exit node in the same organization can select an authorized Exit Node (`exit_node_id`) to route its internet traffic through it.
+
+### Database Schema v5 Migration (`internal/store/db.go`)
+Add to `nodes`:
+- `is_exit_node INTEGER NOT NULL DEFAULT 0`
+- `exit_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL`
+
+### Control Plane Rules (`internal/store/vpn.go`, `internal/api/`)
+- `PATCH /api/v1/orgs/{orgId}/nodes/{nodeId}` accepts `is_exit_node *bool` and `exit_node_id *string`:
+  - Setting `is_exit_node: true` clears `node.ExitNodeID = ""`.
+  - Non-empty `exit_node_id`: rejected with `400` if `node.IsExitNode == true`, if `exit_node_id == node.ID`, or if target node does not exist in the same org / is not `is_exit_node == true` / is not `authorized == true`.
+  - Demoting an Exit Node (`is_exit_node: false`) atomically clears `exit_node_id = NULL` on all nodes in the same org referencing it inside `store.UpdateNode`.
+- `ListActivePeersForNode(ctx, nodeID)`:
+  - If `self.ExitNodeID != ""` and `!self.IsExitNode`: locate authorized target exit node `E` in the same org (`E.IsExitNode == true`). Ensure `E` is present in the returned peers (even in `hub-spoke` mode) and add `"0.0.0.0/0"` to `E.AllowedIPs` (ensuring no other peer has `"0.0.0.0/0"`).
+  - If `self.IsExitNode`: ensure any authorized node `S` in the same org with `S.ExitNodeID == self.ID` is also included in `self`'s returned peers (important in `hub-spoke` mode when an Exit Node is not a Hub).
+- `POST /api/v1/vpn/register` & `POST /api/v1/vpn/sync`:
+  - Response includes `is_exit_node bool` and `exit_node_id string`.
+  - `PeerConfig` includes `is_exit_node bool`.
+
+### Linux Exit Node Data Plane (`github.com/google/nftables`, `internal/vpn/nftables_linux.go`)
+- `ExitNodeManager` interface in `internal/vpn/types.go`:
+  - `EnableExitNode(wgIface, egressIface, orgCIDR string) error`
+  - `DisableExitNode() error`
+- `NFTablesExitNodeManager` implements `ExitNodeManager` using `github.com/google/nftables` and `github.com/google/nftables/expr`:
+  - Uses a dedicated table `inet managed_vpn_exit` so host firewall rules outside this table are never modified.
+  - Auto-detects `egressIface` from the IPv4 default route via `netlink` if `egressIface == ""` (skipping `wgIface`).
+  - Atomically creates/replaces:
+    1. `nat` chain `postrouting` (hook `postrouting`, priority `srcnat`): `ip saddr <orgCIDR> oifname <egressIface> masquerade`.
+    2. `filter` chain `forward` (hook `forward`, priority `filter`):
+       - `iifname <wgIface> oifname <egressIface> accept`
+       - `iifname <egressIface> oifname <wgIface> ct state established,related accept`
+  - `DisableExitNode()` deletes `table inet managed_vpn_exit` (ignoring `ENOENT`).
+- `Daemon`:
+  - When `resp.IsExitNode == true`: enables IP forwarding (`EnableIPForwarding()`) and calls `ExitNode.EnableExitNode(cfg.Interface, cfg.ExitEgressIface, state.OrgCIDR)` (idempotent; only re-applies if params change).
+  - When `resp.IsExitNode == false` or on `teardown()`: calls `ExitNode.DisableExitNode()`.
+  - Client using an Exit Node: `routesFor` expands `0.0.0.0/0` into `0.0.0.0/1` and `128.0.0.0/1` so the host's existing default gateway is preserved and cleanly restored when leaving Exit Node mode. (`netlink_linux.go` only skips prefix-length-0 routes on stale deletion so `0.0.0.0/1` is properly removed on cleanup.)
+- `cmd/vpnclient/main.go`:
+  - `vpnclient up`: adds `--exit-egress-iface` (optional WAN interface override, auto-detected if empty).
+  - `vpnclient status`: displays `is_exit_node` and `exit_node_id`.

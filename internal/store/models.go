@@ -113,6 +113,8 @@ type Node struct {
 	DNSEnabled     bool                `json:"dns_enabled"`
 	DNSResolvers   []string            `json:"dns_resolvers"`
 	InterfaceIPs   map[string][]string `json:"interface_ips"`
+	IsExitNode     bool                `json:"is_exit_node"`
+	ExitNodeID     string              `json:"exit_node_id"`
 	Authorized     bool                `json:"authorized"`
 	Ephemeral      bool                `json:"ephemeral"`
 	LastSeenAt     int64               `json:"last_seen_at"`

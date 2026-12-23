@@ -66,10 +66,11 @@ MANAGED_VPN_PUBLIC_STUN_ENDPOINT=vpn.example.com:3478 \
 | `--dns` | `false` | いいえ | このクライアントのローカル DNS リゾルバーを明示的に有効化（オプトイン） |
 | `--dns-addr` | 空 | いいえ | DNS リゾルバーのリッスンアドレス。空かつ DNS 有効時は `net.JoinHostPort(meshIP, "53")` |
 | `--dns-upstream` | 空 | いいえ | カンマ区切りの上流 DNS リゾルバー。指定時はコントロールプレーンの `dns_resolvers` を上書き |
+| `--exit-egress-iface` | 空 | いいえ | Exit Node が NAT/転送に使用する上位（WAN）インターフェース名。空の場合は IPv4 デフォルトルートから `wgIface` を除いて自動検出 |
 | `--state-dir` | `/var/lib/managed-vpn` | いいえ | 秘密鍵・ノードトークン・状態を保存するディレクトリ（鍵ファイルは `0600`） |
 | `--sync-interval` | `5s` | いいえ | コントロールプレーンへの同期間隔（Go duration） |
 
-内部的に MTU は `1420`（`DefaultMTU`）を使用します。NAT トラバーサル、Hub のレイテンシ計測、リレー動作の詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。オプトイン方式の DNS リゾルバー（`/etc/resolv.conf` を自動変更しないポリシー、正引き命名規則、上流リゾルバー設定）は [dns.md](dns.md) を参照してください。
+内部的に MTU は `1420`（`DefaultMTU`）を使用します。NAT トラバーサル、Hub のレイテンシ計測、リレー動作の詳細は [nat-and-relay.md](nat-and-relay.md) を参照してください。オプトイン方式の DNS リゾルバー（`/etc/resolv.conf` を自動変更しないポリシー、正引き命名規則、上流リゾルバー設定）は [dns.md](dns.md) を参照してください。Exit Node の仕組み（nftables の `inet managed_vpn_exit` テーブル、分割デフォルトルート、`--exit-egress-iface` を含む設定手順）は [exit-node.md](exit-node.md) を参照してください。
 
 ### `vpnclient down`
 
@@ -101,10 +102,13 @@ MANAGED_VPN_PUBLIC_STUN_ENDPOINT=vpn.example.com:3478 \
     "org_cidr": "100.64.1.0/24",
     "dns_domain": "default.mesh",
     "topology_mode": "hub-spoke",
-    "is_hub": false
+    "is_hub": false,
+    "is_exit_node": false
   },
   "topology_mode": "hub-spoke",
   "is_hub": false,
+  "is_exit_node": false,
+  "exit_node_id": "",
   "role": "spoke",
   "rx_bytes": 12345,
   "tx_bytes": 67890
@@ -113,7 +117,7 @@ MANAGED_VPN_PUBLIC_STUN_ENDPOINT=vpn.example.com:3478 \
 
 （秘密情報である `node_token` は `vpnclient status` の出力からは除外されます。）
 
-`topology_mode` と `is_hub` は保存済み状態から引き継がれ、`hub-spoke` モードでは `role` が `hub` または `spoke` になります。統計取得に失敗した場合は `error` フィールドにエラー文字列が入ります。
+`topology_mode` と `is_hub` は保存済み状態から引き継がれ、`hub-spoke` モードでは `role` が `hub` または `spoke` になります。`is_exit_node` と `exit_node_id` も保存済み状態から引き継がれ、そのノードが Exit Node かどうか、および利用中の Exit Node のノード ID を示します。統計取得に失敗した場合は `error` フィールドにエラー文字列が入ります。
 
 ## 3. ロールと権限
 
@@ -122,7 +126,7 @@ MANAGED_VPN_PUBLIC_STUN_ENDPOINT=vpn.example.com:3478 \
 | ロール | 説明・主な権限 |
 | --- | --- |
 | `owner` | 組織の最上位ロール。メンバーのロール変更、`owner` の追加・削除、`admin` ができる操作すべてを実行可能 |
-| `admin` | 組織管理者。事前認証キーの一覧・作成・失効、ノードの一覧・更新（認可・タグ・AllowedIPs・トポロジー関連設定）・削除、メンバー追加、`owner` 以外のメンバー削除、組織設定の変更（トポロジーモード等）が可能 |
+| `admin` | 組織管理者。事前認証キーの一覧・作成・失効、ノードの一覧・更新（認可・タグ・AllowedIPs・トポロジー関連設定・DNS・Exit Node 設定）・削除、メンバー追加、`owner` 以外のメンバー削除、組織設定の変更（トポロジーモード等）が可能 |
 | `member` | 一般メンバー。所属組織の一覧、メンバー一覧、ノード一覧などの参照のみ可能。キー管理やノード変更は不可 |
 
 実装上、`owner` の追加・`owner` のロール変更・`owner` の削除には `owner` 権限（または System Admin）が必要です。メンバー追加（`POST /members`）は `admin` 以上、ロール変更（`PATCH /members/{userId}`）は `owner` のみ、メンバー削除（`DELETE /members/{userId}`）は `admin` 以上（対象が `owner` の場合は `owner` が必要）です。
@@ -189,8 +193,8 @@ MANAGED_VPN_PUBLIC_STUN_ENDPOINT=vpn.example.com:3478 \
 
 | メソッド | パス | 必要権限 | 説明 |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/orgs/{orgId}/nodes` | 組織 `member` 以上 | ノード一覧 `{ "nodes": [...] }`。各ノードには Schema v3 の `local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id` と、Schema v4 の `dns_enabled`、`dns_resolvers`、`interface_ips` も含まれる |
-| `PATCH` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | 本体 `{ "name"?, "authorized"?, "tags"?, "allowed_ips"? }`。Hub-Spoke 拡張で `is_hub`（bool）と `hub_node_id`（文字列、`""` で固定解除）、DNS 拡張で `dns_enabled`（bool）と `dns_resolvers`（`[]string`）も受け付ける。返却値は更新後のノード |
+| `GET` | `/api/v1/orgs/{orgId}/nodes` | 組織 `member` 以上 | ノード一覧 `{ "nodes": [...] }`。各ノードには Schema v3 の `local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id`、Schema v4 の `dns_enabled`、`dns_resolvers`、`interface_ips`、Schema v5 の `is_exit_node`、`exit_node_id` も含まれる |
+| `PATCH` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | 本体 `{ "name"?, "authorized"?, "tags"?, "allowed_ips"? }`。Hub-Spoke 拡張で `is_hub`（bool）と `hub_node_id`（文字列、`""` で固定解除）、DNS 拡張で `dns_enabled`（bool）と `dns_resolvers`（`[]string`）、Exit Node 拡張で `is_exit_node`（bool）と `exit_node_id`（文字列、`""` で解除）も受け付ける。返却値は更新後のノード |
 | `DELETE` | `/api/v1/orgs/{orgId}/nodes/{nodeId}` | 組織 `admin` 以上 | ノード削除。`204` |
 
 DNS 拡張の入力検証（SPEC Section 8）:
@@ -205,6 +209,15 @@ Hub-Spoke 拡張の入力検証（SPEC Section 6）:
 - Hub ノード自身は `hub_node_id` を持てない。
 - `is_hub` を `false` に降格すると、組織内でそのノードを参照している `hub_node_id` はクリアされる。
 - ノード更新の応答は更新後のノード（`is_hub` / `hub_node_id` を含む）。VPN register/sync の応答には `topology_mode` と `is_hub` が含まれます（下記参照）。
+
+Exit Node 拡張の入力検証と挙動（SPEC Section 9）:
+
+- `is_exit_node: true` を設定すると、そのノード自身の `exit_node_id` はクリアされる（Exit Node 自身は別の Exit Node を指定できない）。
+- 非空の `exit_node_id` は、同一組織に存在する承認済み（`authorized = true`）かつ `is_exit_node = true` のノードである必要がある。自分自身のノード ID、別組織・存在しないノード、Exit Node でないノード、未承認ノードを指定すると `400 Bad Request` を返す。
+- `exit_node_id: ""` を送ると Exit Node の利用を解除する。
+- Exit Node を降格（`is_exit_node: false`）すると、同じ組織内でその Exit Node を参照していた全ノードの `exit_node_id` がアトミックにクリアされる。
+- Exit Node を利用するクライアントのピア計算では、対象 Exit Node が `hub-spoke` モードでも必ずピアに含まれ、その `AllowedIPs` に `0.0.0.0/0` が追加される。Exit Node 自身のピア一覧には、その Exit Node を参照している承認済みノードが含まれる。
+- 詳細なデータプレーンと設定手順は [exit-node.md](exit-node.md) を参照。
 
 ### System Admin
 
@@ -222,8 +235,8 @@ Hub-Spoke 拡張の入力検証（SPEC Section 6）:
 
 | メソッド | パス | 説明 |
 | --- | --- | --- |
-| `POST` | `/api/v1/vpn/register` | 事前認証キーでノードを登録。リクエストは `auth_key`、`public_key`、`hostname`、`listen_port`、`endpoint` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id`、`interface_ips` を任意で受け付ける。`201 { "node_id", "node_token", "mesh_ip", "org_cidr", "dns_domain", "dns_enabled", "dns_resolvers", "dns_records", "topology_mode", "is_hub", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
-| `POST` | `/api/v1/vpn/sync` | `Authorization: Bearer <node_token>`。リクエストは `endpoint`、`listen_port`、`rx_bytes`、`tx_bytes` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id`、`interface_ips` を任意で受け付ける。`200 { "node_id", "mesh_ip", "org_cidr", "authorized", "topology_mode", "is_hub", "dns_domain", "dns_enabled", "dns_resolvers", "dns_records", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
+| `POST` | `/api/v1/vpn/register` | 事前認証キーでノードを登録。リクエストは `auth_key`、`public_key`、`hostname`、`listen_port`、`endpoint` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id`、`interface_ips` を任意で受け付ける。`201 { "node_id", "node_token", "mesh_ip", "org_cidr", "dns_domain", "dns_enabled", "dns_resolvers", "dns_records", "topology_mode", "is_hub", "is_exit_node", "exit_node_id", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
+| `POST` | `/api/v1/vpn/sync` | `Authorization: Bearer <node_token>`。リクエストは `endpoint`、`listen_port`、`rx_bytes`、`tx_bytes` に加え、`local_endpoints`、`relay_port`、`hub_latencies`、`connection_mode`、`relay_hub_id`、`interface_ips` を任意で受け付ける。`200 { "node_id", "mesh_ip", "org_cidr", "authorized", "topology_mode", "is_hub", "is_exit_node", "exit_node_id", "dns_domain", "dns_enabled", "dns_resolvers", "dns_records", "peers": [...], "stun_servers": [...], "hubs": [...] }` |
 
 NAT トラバーサル / リレー関連フィールド:
 
@@ -248,6 +261,17 @@ DNS 関連フィールド（SPEC Section 8）:
 | `dns_enabled` | ノード更新リクエスト / レスポンス / ノード一覧 | `bool` | このノードの DNS リゾルバーが有効かどうか（既定 `false`） |
 | `dns_resolvers` | ノード更新リクエスト / レスポンス / ノード一覧 | `[]string` | このノードの上流 DNS リゾルバー一覧（`ip:port` 形式） |
 | `dns_records` | レスポンス | `[]DNSNodeRecord` | 同一組織内の承認済みノード（自分自身を含む）の正引きレコード。未承認ノードには空配列 `[]` |
+
+Exit Node 関連フィールド（SPEC Section 9）:
+
+| フィールド | 方向 | 型 | 説明 |
+| --- | --- | --- | --- |
+| `is_exit_node` | ノード更新リクエスト / ノード一覧 / VPN API レスポンス / `PeerConfig` | `bool` | このノードが Exit Node かどうか（既定 `false`）。VPN API レスポンスと `PeerConfig` ではピアの Exit Node フラグも示す |
+| `exit_node_id` | ノード更新リクエスト / ノード一覧 / VPN API レスポンス | `string` | このノードがインターネット通信をルーティングする Exit Node のノード ID（未使用時は空文字）。Exit Node 自身では空になる |
+
+- ノード更新リクエストでは `is_exit_node`（`*bool`）と `exit_node_id`（`*string`、`""` で解除）を部分更新できる。
+- クライアントが `exit_node_id` を設定している場合、対象 Exit Node のピアの `allowed_ips` に `0.0.0.0/0` が含まれる。クライアントはこれを `0.0.0.0/1` と `128.0.0.0/1` の分割デフォルトルートとして適用する。
+- データプレーン（`inet managed_vpn_exit` テーブル、`--exit-egress-iface`）と設定手順の詳細は [exit-node.md](exit-node.md) を参照。
 
 `DNSNodeRecord` の形式:
 
@@ -288,11 +312,12 @@ DNS 関連フィールド（SPEC Section 8）:
   "persistent_keepalive_sec": 25,
   "local_endpoints": ["192.168.1.20:51820"],
   "relay_port": 0,
-  "is_hub": false
+  "is_hub": false,
+  "is_exit_node": false
 }
 ```
 
-`/api/v1/vpn/sync` でノードが未承認（`authorized = false`）の場合、ピア一覧は空配列 `[]` が返ります。`mesh` モードでは承認済みの他ノードがピアになり、`hub-spoke` モードでは [hub-spoke.md](hub-spoke.md) に記載した Hub/Spoke のピア計算ルールに従います。`hub-spoke` モードで未固定 Spoke のプライマリ Hub は、送信された `hub_latencies` を基に最小レイテンシの Hub が自動選択されます。NAT 越えの動作とリレーの詳細は [nat-and-relay.md](nat-and-relay.md) を、DNS リゾルバーと正引きの詳細は [dns.md](dns.md) を参照してください。
+`/api/v1/vpn/sync` でノードが未承認（`authorized = false`）の場合、ピア一覧は空配列 `[]` が返ります。`mesh` モードでは承認済みの他ノードがピアになり、`hub-spoke` モードでは [hub-spoke.md](hub-spoke.md) に記載した Hub/Spoke のピア計算ルールに従います。`hub-spoke` モードで未固定 Spoke のプライマリ Hub は、送信された `hub_latencies` を基に最小レイテンシの Hub が自動選択されます。NAT 越えの動作とリレーの詳細は [nat-and-relay.md](nat-and-relay.md) を、DNS リゾルバーと正引きの詳細は [dns.md](dns.md) を、Exit Node のルールとデータプレーンの詳細は [exit-node.md](exit-node.md) を参照してください。
 
 ### 監査ログの主なイベント
 

@@ -471,6 +471,8 @@ type updateNodeRequest struct {
 	HubNodeID    *string   `json:"hub_node_id"`
 	DNSEnabled   *bool     `json:"dns_enabled"`
 	DNSResolvers *[]string `json:"dns_resolvers"`
+	IsExitNode   *bool     `json:"is_exit_node"`
+	ExitNodeID   *string   `json:"exit_node_id"`
 }
 
 // normalizeDNSResolvers validates and normalizes upstream DNS resolver entries.
@@ -585,6 +587,41 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		node.DNSResolvers = resolvers
+	}
+	if req.IsExitNode != nil {
+		node.IsExitNode = *req.IsExitNode
+		if node.IsExitNode {
+			node.ExitNodeID = ""
+		}
+	}
+	if req.ExitNodeID != nil {
+		exitNodeID := strings.TrimSpace(*req.ExitNodeID)
+		if exitNodeID == "" {
+			node.ExitNodeID = ""
+		} else {
+			if node.IsExitNode {
+				writeError(w, http.StatusBadRequest, "an exit node cannot use another exit node")
+				return
+			}
+			if exitNodeID == node.ID {
+				writeError(w, http.StatusBadRequest, "a node cannot use itself as an exit node")
+				return
+			}
+			target, err := s.Store.GetNodeByID(r.Context(), exitNodeID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					writeError(w, http.StatusBadRequest, "exit_node_id must reference an exit node in the same organization")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, "failed to load exit node")
+				return
+			}
+			if target.OrgID != node.OrgID || !target.IsExitNode || !target.Authorized {
+				writeError(w, http.StatusBadRequest, "exit_node_id must reference an authorized exit node in the same organization")
+				return
+			}
+			node.ExitNodeID = target.ID
+		}
 	}
 	if req.HubNodeID != nil {
 		hubNodeID := strings.TrimSpace(*req.HubNodeID)
